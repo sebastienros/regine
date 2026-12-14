@@ -53,6 +53,8 @@ public sealed class Prefilter
     public int MaxBack { get; init; }
     public int FixedCodePointBack { get; init; } // > 0 when prefix is exact N code points in /u mode (e.g. `[a-q][^u-z]{13}x` -> 14!)
     public SimdScanners.CompiledCharClass? TrailingRequiredClass { get; init; }
+    // For LeadingCharClass when non-multiline ^ appears in a leading alternation (e.g. `(?:^|:|,)`)
+    public bool AllowPositionZero { get; init; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int FindNextCandidate(ReadOnlySpan<char> text, int pos, int minMatchLen, out int failAdvanceTo)
@@ -113,6 +115,11 @@ public sealed class Prefilter
 
             case PrefilterKind.LeadingCharClass:
                 {
+                    if (pos == 0 && AllowPositionZero)
+                    {
+                        failAdvanceTo = 1;
+                        return 0;
+                    }
                     int idx = CharClass!.IndexOfMatch(text.Slice(pos));
                     if (idx < 0) return -1;
                     int cand = pos + idx;
@@ -423,6 +430,7 @@ public static class PrefilterAnalyzer
                 }
 
                 bool allOk = true;
+                int leadMinLen = int.MaxValue;
                 for (int i = 0; i < multiLits.Length; i++)
                 {
                     string ml = multiLits[i];
@@ -432,10 +440,23 @@ public static class PrefilterAnalyzer
                         allOk = false;
                         break;
                     }
+                    if (ml.Length < leadMinLen) leadMinLen = ml.Length;
                 }
 
                 if (allOk)
                 {
+                    // When leading multi-literal prefixes are very short (2 chars -> 2-byte Teddy, or 3 chars vs >=5-char inner),
+                    // prefer BoundedInnerMultiLiteral if every branch has a longer inner literal (e.g. 5-char `gtaaa`/`tttac`).
+                    if (leadMinLen < 4
+                        && TryExtractBoundedInnerAnchor(root, unicodeMode, out var boundedMulti)
+                        && boundedMulti!.Kind == PrefilterKind.BoundedInnerMultiLiteral
+                        && (leadMinLen < 3
+                            ? boundedMulti.MultiLiteralTeddy!.MinLength > leadMinLen
+                            : boundedMulti.MultiLiteralTeddy!.MinLength >= leadMinLen + 2))
+                    {
+                        return boundedMulti;
+                    }
+
                     return new Prefilter
                     {
                         Kind = PrefilterKind.LeadingMultiLiteral,
@@ -446,7 +467,7 @@ public static class PrefilterAnalyzer
         }
 
         // 3. Check for Inner Literal preceded by 1 or 2 char-class runs OR bounded char-set prefix
-        //    (Email `@`, URI `://`, IPv4 `.`, `\w+\s+Holmes`, `[a-zA-Z]+ing`, `\b\w+n\b`!)
+        //    (Email `@`, URI `://`, IPv4 `.`, `\w+\s+Holmes`, `[a-zA-Z]+ing`, `\b\w+n\b`, `(?:^|:|,)(?:\s*\[)+`!)
         if (TryExtractInnerLiteralWithPrefix(root, hasBackreferences, hasLookbehind, out var innerPrefilter))
         {
             return innerPrefilter!;
@@ -483,9 +504,14 @@ public static class PrefilterAnalyzer
             }
         }
 
-        // 7. Leading selective character class (handles optional leading items like `[01]?\d`!)
-        if (TryExtractFirstCharClass(root, unicodeMode, out var firstRanges, out bool canEmpty) && !canEmpty)
+        // 7. Leading selective character class (handles optional leading items like `[01]?\d` and non-multiline `^` in `(?:^|:|,)`!)
+        if (TryExtractFirstCharClass(root, unicodeMode, out var firstRanges, out bool canMatchAtPosGt0, out bool canEmptyAtPosGt0, out bool allowPosZero)
+            && !canEmptyAtPosGt0)
         {
+            if (!canMatchAtPosGt0 && allowPosZero)
+            {
+                return new Prefilter { Kind = PrefilterKind.StartAnchor };
+            }
             int maxCp = unicodeMode ? CodePointRangeOps.MaxUnicode : CodePointRangeOps.MaxBmp;
             int total = CodePointRangeOps.TotalCount(firstRanges);
             if (total > 0 && total < maxCp - 10)
@@ -498,7 +524,8 @@ public static class PrefilterAnalyzer
                     return new Prefilter
                     {
                         Kind = PrefilterKind.LeadingCharClass,
-                        CharClass = new SimdScanners.CompiledCharClass(firstRanges, unicodeMode)
+                        CharClass = new SimdScanners.CompiledCharClass(firstRanges, unicodeMode),
+                        AllowPositionZero = allowPosZero,
                     };
                 }
             }
@@ -617,7 +644,15 @@ public static class PrefilterAnalyzer
     private static bool TryExtractInnerLiteralWithPrefix(RegExpNode root, bool hasBackreferences, bool hasLookbehind, out Prefilter? prefilter)
     {
         prefilter = null;
-        if (root is not SequenceNode seq || seq.Items.Length < 2) return false;
+
+        // Also support top-level Quantifier(min >= 1) wrapping a SequenceNode (e.g. `(?:\s*\[)+`)!
+        RegExpNode unwrappedRoot = UnwrapCapture(root);
+        if (unwrappedRoot is QuantifierNode rootQ && rootQ.Min >= 1 && rootQ.Body is SequenceNode rootInnerSeq && rootInnerSeq.Items.Length >= 2)
+        {
+            return TryExtractInnerLiteralWithPrefix(rootInnerSeq, hasBackreferences, hasLookbehind, out prefilter);
+        }
+
+        if (unwrappedRoot is not SequenceNode seq || seq.Items.Length < 2) return false;
 
         // Skip leading zero-width assertions (e.g., `\b` in IPv4 or `\b\w+n\b`!)
         int idx = 0;
@@ -666,8 +701,69 @@ public static class PrefilterAnalyzer
             }
         }
 
+        // Subcase 0b: Bounded BMP prefix (e.g. `(?:^|:|,)`) + (direct OR `Quantifier(min >= 1, Sequence)` containing)
+        // `Quantifier(min >= 0, CharClass)` + required inner literal (e.g. `(?:^|:|,)(?:\s*\[)+` or `[:,]\s*\[`)!
+        if (idx + 1 < seq.Items.Length)
+        {
+            RegExpNode p0 = UnwrapCapture(seq.Items[idx]);
+            if (p0.MaxLength is >= 1 and <= 8 && p0.MinLength <= 8)
+            {
+                QuantifierNode? stage2Q = null;
+                RegExpNode? stage2LitHolder = null;
+                RegExpNode nextItem = UnwrapCapture(seq.Items[idx + 1]);
+                if (nextItem is QuantifierNode qOuter && qOuter.Min >= 1 && qOuter.Body is SequenceNode qInnerSeq && qInnerSeq.Items.Length >= 2)
+                {
+                    if (UnwrapCapture(qInnerSeq.Items[0]) is QuantifierNode q2)
+                    {
+                        stage2Q = q2;
+                        stage2LitHolder = qInnerSeq.Items[1];
+                    }
+                }
+                else if (idx + 2 < seq.Items.Length && nextItem is QuantifierNode q2Direct)
+                {
+                    stage2Q = q2Direct;
+                    stage2LitHolder = seq.Items[idx + 2];
+                }
+
+                if (stage2Q is not null && stage2LitHolder is not null
+                    && stage2Q.Body is CharClassNode cc2 && !cc2.IsEmpty && cc2.GetCompiled().CanStepBmpFast
+                    && TryExtractLeadingLiteral(stage2LitHolder, out string? litS2, out bool litS2Ic, out bool litS2U)
+                    && litS2 is { Length: >= 1 }
+                    && (!litS2Ic || SimdScanners.CanUseUnicodeIgnoreCaseFast(litS2, litS2U))
+                    && IsLiteralDisjointFromRanges(litS2, litS2Ic, litS2U, cc2.Ranges))
+                {
+                    var p0Ranges = new List<CodePointRange>(8);
+                    if (TryCollectAllBmpRanges(p0, p0Ranges))
+                    {
+                        var norm0 = CodePointRangeOps.Normalize(p0Ranges);
+                        int p0Count = CodePointRangeOps.TotalCount(norm0);
+                        if (norm0.Length > 0 && CodePointRangeOps.AreDisjoint(norm0, cc2.Ranges)
+                            && (p0.MinLength == 0 || litS2.Length >= 2 || p0Count >= 2))
+                        {
+                            var synthCc0 = new CharClassNode(norm0, unicodeMode: false);
+                            prefilter = new Prefilter
+                            {
+                                Kind = PrefilterKind.InnerLiteralWithPrefixClass,
+                                Literal = litS2,
+                                IgnoreCaseLiteral = litS2Ic ? new SimdScanners.UnicodeIgnoreCaseLiteral(litS2, litS2U) : null,
+                                PrefixLoopClass = synthCc0.GetCompiled(),
+                                PrefixLoopCharClassNode = synthCc0,
+                                PrefixLoopMin = p0.MinLength,
+                                PrefixLoopMax = p0.MaxLength,
+                                PrefixLoopClass2 = cc2.GetCompiled(),
+                                PrefixLoopMin2 = stage2Q.Min,
+                                PrefixLoopMax2 = stage2Q.Max,
+                                SkipPastInnerLiteralOnFail = false,
+                            };
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Case A: Direct sequence `seq.Items[idx]` + `seq.Items[idx+1]`
-        // Case B: `seq.Items[idx]` is a Quantifier(min >= 1) whose body is a SequenceNode `[prefix, literal, ...]` (e.g., `(?:octet\.){3}`)!
+        // Case B: `seq.Items[idx]` is a Quantifier(min >= 1) whose body is a SequenceNode `[prefix, literal, ...]` (e.g., `(?:octet\.){3}` or `(?:\s*\[)+`)!
         RegExpNode prefixNode;
         RegExpNode literalHolder;
         bool isDirectSeq = false;
@@ -706,19 +802,20 @@ public static class PrefilterAnalyzer
             requireTrailingNonWord = true;
         }
 
-        // Subcase 1: Direct Quantifier(CharClassNode) (can be unbounded like `[\w\.+-]+`, `[\w]+`, `[a-zA-Z]+`)
+        // Subcase 1: Direct Quantifier(CharClassNode) (can be unbounded like `[\w\.+-]+`, `[\w]+`, `[a-zA-Z]+`, or `\s*` before `[`)
         RegExpNode unwrappedPrefix = UnwrapCapture(prefixNode);
 
-        if (unwrappedPrefix is QuantifierNode q && q.Min >= 1 && q.Body is CharClassNode cc && !cc.IsEmpty && cc.GetCompiled().CanStepBmpFast)
+        if (unwrappedPrefix is QuantifierNode q && q.Body is CharClassNode cc && !cc.IsEmpty && cc.GetCompiled().CanStepBmpFast)
         {
             int prefixCardinality = CodePointRangeOps.TotalCount(cc.Ranges);
             if (prefixCardinality < 10) return false;
 
             bool disjoint = IsLiteralDisjointFromRanges(lit, litIc, litU, cc.Ranges);
+            if (q.Min == 0 && !disjoint) return false;
             // Allow non-disjoint literal when literal is selective (len >= 2 like `ing` in `[a-zA-Z]+ing`, OR trailing `\b` like `\b\w+n\b`)!
             if (!disjoint && lit.Length < 2 && !requireTrailingNonWord) return false;
 
-            bool skipPastOnFail = disjoint && !hadLeadingAssertion && q.QuantifierType == QuantifierType.Possessive
+            bool skipPastOnFail = q.Min >= 1 && disjoint && !hadLeadingAssertion && q.QuantifierType == QuantifierType.Possessive
                 && q.Max == int.MaxValue && !hasBackreferences && !hasLookbehind;
 
             prefilter = new Prefilter
@@ -958,23 +1055,37 @@ public static class PrefilterAnalyzer
     {
         lit = null; ic = false; um = false; minBack = 0; maxBack = 0;
         branch = UnwrapCapture(branch);
+        if (branch is AtomNode directAtom && directAtom.Text.Length >= 2 && !directAtom.HasLoneSurrogate
+            && IsBmpNonSurrogateString(directAtom.Text)
+            && (!directAtom.IgnoreCase || SimdScanners.CanUseUnicodeIgnoreCaseFast(directAtom.Text, directAtom.UnicodeMode)))
+        {
+            lit = directAtom.Text; ic = directAtom.IgnoreCase; um = directAtom.UnicodeMode;
+            minBack = 0; maxBack = 0;
+            return true;
+        }
         if (branch is not SequenceNode seq || seq.Items.Length < 2) return false;
 
         int minU = 0, maxU = 0, fixedCp = 0;
         bool exactCp = true;
+        int bestLen = 0;
         for (int i = 0; i < seq.Items.Length && maxU <= 16; i++)
         {
             RegExpNode item = UnwrapCapture(seq.Items[i]);
-            if (item is AtomNode a && a.Text.Length >= 2 && !a.HasLoneSurrogate)
+            if (item is AtomNode a && a.Text.Length >= 2 && !a.HasLoneSurrogate
+                && IsBmpNonSurrogateString(a.Text)
+                && (!a.IgnoreCase || SimdScanners.CanUseUnicodeIgnoreCaseFast(a.Text, a.UnicodeMode)))
             {
-                lit = a.Text; ic = a.IgnoreCase; um = a.UnicodeMode;
-                minBack = minU; maxBack = maxU;
-                return true;
+                if (a.Text.Length > bestLen)
+                {
+                    bestLen = a.Text.Length;
+                    lit = a.Text; ic = a.IgnoreCase; um = a.UnicodeMode;
+                    minBack = minU; maxBack = maxU;
+                }
             }
             if (!TryAccumulateBoundedUnits(item, unicodeMode, ref minU, ref maxU, ref fixedCp, ref exactCp))
-                return false;
+                break;
         }
-        return false;
+        return bestLen >= 2;
     }
 
     private static bool TryAccumulateBoundedUnits(
@@ -1230,24 +1341,47 @@ public static class PrefilterAnalyzer
     }
 
     /// <summary>
-    /// Computes the set of possible first characters of <paramref name="node"/>, properly propagating through optional (`min=0`) leading items!
+    /// Computes the set of possible first characters of <paramref name="node"/> at positions &gt; 0,
+    /// properly propagating through optional (`min=0`) leading items while treating non-multiline `^`
+    /// as position-0-only (<paramref name="allowPosZero"/>) so it never pollutes `pos &gt; 0` scanning!
     /// </summary>
-    private static bool TryExtractFirstCharClass(RegExpNode node, bool unicodeMode, out CodePointRange[] ranges, out bool canEmpty)
+    private static bool TryExtractFirstCharClass(
+        RegExpNode node,
+        bool unicodeMode,
+        out CodePointRange[] ranges,
+        out bool canMatchAtPosGt0,
+        out bool canEmptyAtPosGt0,
+        out bool allowPosZero)
     {
         ranges = [];
-        canEmpty = false;
+        canMatchAtPosGt0 = true;
+        canEmptyAtPosGt0 = false;
+        allowPosZero = false;
         switch (node.Kind)
         {
             case RegExpNodeKind.Empty:
-            case RegExpNodeKind.Assertion:
             case RegExpNodeKind.Lookaround:
-                canEmpty = true;
+                canEmptyAtPosGt0 = true;
                 return true;
+
+            case RegExpNodeKind.Assertion:
+                {
+                    var a = (AssertionNode)node;
+                    if (a.AssertionKind == AssertionKind.StartOfInput)
+                    {
+                        canMatchAtPosGt0 = false;
+                        canEmptyAtPosGt0 = false;
+                        allowPosZero = true;
+                        return true;
+                    }
+                    canEmptyAtPosGt0 = true;
+                    return true;
+                }
 
             case RegExpNodeKind.Atom:
                 {
                     var a = (AtomNode)node;
-                    if (a.Text.Length == 0) { canEmpty = true; return true; }
+                    if (a.Text.Length == 0) { canEmptyAtPosGt0 = true; return true; }
                     if (a.HasLoneSurrogate) return false;
                     int cp = a.UnicodeMode && a.Text.Length >= 2 && char.IsSurrogatePair(a.Text[0], a.Text[1])
                         ? char.ConvertToUtf32(a.Text[0], a.Text[1])
@@ -1263,14 +1397,25 @@ public static class PrefilterAnalyzer
                 return true;
 
             case RegExpNodeKind.Capture:
-                return TryExtractFirstCharClass(((CaptureNode)node).Body, unicodeMode, out ranges, out canEmpty);
+                return TryExtractFirstCharClass(((CaptureNode)node).Body, unicodeMode, out ranges, out canMatchAtPosGt0, out canEmptyAtPosGt0, out allowPosZero);
 
             case RegExpNodeKind.Quantifier:
                 {
                     var q = (QuantifierNode)node;
-                    if (!TryExtractFirstCharClass(q.Body, unicodeMode, out ranges, out bool bodyEmpty))
+                    if (!TryExtractFirstCharClass(q.Body, unicodeMode, out ranges, out bool bodyCanMatchGt0, out bool bodyEmptyGt0, out bool bodyAllowZero))
                         return false;
-                    canEmpty = q.Min == 0 || bodyEmpty;
+                    if (q.Min == 0)
+                    {
+                        canMatchAtPosGt0 = true;
+                        canEmptyAtPosGt0 = true;
+                        allowPosZero = bodyAllowZero;
+                    }
+                    else
+                    {
+                        canMatchAtPosGt0 = bodyCanMatchGt0;
+                        canEmptyAtPosGt0 = bodyEmptyGt0;
+                        allowPosZero = bodyAllowZero;
+                    }
                     return true;
                 }
 
@@ -1278,13 +1423,20 @@ public static class PrefilterAnalyzer
                 {
                     var items = ((SequenceNode)node).Items;
                     var list = new List<CodePointRange>(4);
-                    canEmpty = true;
-                    for (int i = 0; i < items.Length && canEmpty; i++)
+                    canEmptyAtPosGt0 = true;
+                    for (int i = 0; i < items.Length && canEmptyAtPosGt0; i++)
                     {
-                        if (!TryExtractFirstCharClass(items[i], unicodeMode, out var itemRanges, out bool itemEmpty))
+                        if (!TryExtractFirstCharClass(items[i], unicodeMode, out var itemRanges, out bool itemCanMatchGt0, out bool itemEmptyGt0, out bool itemAllowZero))
                             return false;
+                        if (itemAllowZero) allowPosZero = true;
+                        if (!itemCanMatchGt0)
+                        {
+                            canMatchAtPosGt0 = false;
+                            canEmptyAtPosGt0 = false;
+                            break;
+                        }
                         list.AddRange(itemRanges);
-                        if (!itemEmpty) canEmpty = false;
+                        if (!itemEmptyGt0) canEmptyAtPosGt0 = false;
                     }
                     ranges = CodePointRangeOps.Normalize(list);
                     return true;
@@ -1293,14 +1445,20 @@ public static class PrefilterAnalyzer
             case RegExpNodeKind.Alternative:
                 {
                     var branches = ((AlternativeNode)node).Branches;
-                    if (branches.Length == 0) { canEmpty = true; return true; }
+                    if (branches.Length == 0) { canEmptyAtPosGt0 = true; return true; }
                     var list = new List<CodePointRange>(branches.Length * 2);
+                    canMatchAtPosGt0 = false;
                     for (int i = 0; i < branches.Length; i++)
                     {
-                        if (!TryExtractFirstCharClass(branches[i], unicodeMode, out var bRanges, out bool bEmpty))
+                        if (!TryExtractFirstCharClass(branches[i], unicodeMode, out var bRanges, out bool bCanMatchGt0, out bool bEmptyGt0, out bool bAllowZero))
                             return false;
-                        list.AddRange(bRanges);
-                        if (bEmpty) canEmpty = true;
+                        if (bAllowZero) allowPosZero = true;
+                        if (bCanMatchGt0)
+                        {
+                            canMatchAtPosGt0 = true;
+                            list.AddRange(bRanges);
+                            if (bEmptyGt0) canEmptyAtPosGt0 = true;
+                        }
                     }
                     ranges = CodePointRangeOps.Normalize(list);
                     return true;

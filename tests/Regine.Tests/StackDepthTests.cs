@@ -201,8 +201,10 @@ public class StackDepthTests
     [InlineData(500, "(", ")", "")]
     [InlineData(2000, "(", ")", "u")]
     [InlineData(10000, "(", ")", "v")]
+    [InlineData(20000, "(", ")", "u")]
     [InlineData(500, "(?:", ")", "")]
     [InlineData(2000, "(?:", ")", "u")]
+    [InlineData(20000, "(?:", ")", "u")]
     [InlineData(500, "(?=", ")", "u")]
     [InlineData(500, "(?<=", ")", "u")]
     [InlineData(500, "(?i:", ")", "u")]
@@ -217,6 +219,32 @@ public class StackDepthTests
             Assert.Throws<RegExpSyntaxException>(() =>
                 new RegExp(pattern, flags, new RegExpOptions { UseCache = false }));
         });
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("u")]
+    [InlineData("v")]
+    public void DeeplyNestedFiniteQuantifiers_AtDepth300_Succeeds(string flags)
+    {
+        // Jint RegExpCaptureTests.UnicodePatternsSupportDeeplyNestedFiniteQuantifiers
+        string pattern = Repeat("(?:", 300) + "a" + Repeat("){1}", 300);
+        var re = new RegExp(pattern, flags, new RegExpOptions { UseCache = false });
+        Assert.True(re.IsMatch("a"));
+        Assert.False(re.IsMatch("b"));
+        Assert.Equal("a", re.Exec("xxayy")?.Value);
+    }
+
+    [Theory]
+    [InlineData(20000, "(", ")", "u")]
+    [InlineData(20000, "(?:", ")", "u")]
+    [InlineData(20000, "[", "]", "v")]
+    public void HostileExcessiveNesting_ThrowsCatchableSyntaxException_OnStandardStack(
+        int depth, string open, string close, string flags)
+    {
+        string pattern = Repeat(open, depth) + "a" + Repeat(close, depth);
+        Assert.Throws<RegExpSyntaxException>(() =>
+            new RegExp(pattern, flags, new RegExpOptions { UseCache = false }));
     }
 
     [Fact]

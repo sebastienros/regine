@@ -1,7 +1,7 @@
 // Real V8 14.6 (Node.js) benchmark harness for head-to-head comparison with Regine (.NET 10 / 11)
 import fs from 'node:fs';
 
-const config = JSON.parse(fs.readFileSync(0, 'utf8'));
+const config = JSON.parse(fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
 const { corpus, corpusUnicode, workloads, mode } = config;
 
 // Create 8 distinct string copies (same content, separate V8 HeapString objects) to avoid RegExpResultsCache illusions

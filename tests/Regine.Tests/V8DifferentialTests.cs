@@ -268,7 +268,7 @@ public class V8DifferentialTests
     private static V8OracleResult[] RunV8Oracle(string nodePath, TestCase[] cases)
     {
         string script = @"
-const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
 const fromUnits = arr => String.fromCharCode(...arr);
 const toUnits = s => { const a = new Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
 const out = input.map(tc => {

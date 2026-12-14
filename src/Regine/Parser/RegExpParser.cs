@@ -26,7 +26,7 @@ public ref struct RegExpParser
     private List<BackReferenceNode>? _unresolvedNamedBackRefs;
     private HashSet<string>? _activeScopeNames;
     private int _nestingDepth;
-    private const int MaxNestingDepth = 256;
+    private const int MaxNestingDepth = 512;
 
     private bool IsUnicode => (_flags & RegExpFlags.Unicode) != 0;
     private bool IsUnicodeSets => (_flags & RegExpFlags.UnicodeSets) != 0;
@@ -197,6 +197,15 @@ public ref struct RegExpParser
                     }
                 }
 
+                // In Unicode mode (/u, /v), lone surrogates must never coalesce into pendingChars
+                // where adjacent lone lead + lone trail surrogates (e.g. `\uD83D` + raw `\uDC38`) would fuse into a surrogate pair!
+                if (IsUnicodeMode && (uint)(cp - 0xD800) <= 0x7FF)
+                {
+                    FlushPendingChars(ref pendingChars, ref single, ref items, pendingIgnoreCase);
+                    AppendItem(ref single, ref items, CreateAtomFromCodePoint(cp));
+                    continue;
+                }
+
                 // Append directly to pending literal buffer
                 if (pendingChars is not null && pendingIgnoreCase != IsIgnoreCase)
                 {
@@ -258,6 +267,12 @@ public ref struct RegExpParser
                             FlushPendingChars(ref pendingChars, ref single, ref items, pendingIgnoreCase);
                             var atom = CreateAtomFromCodePoint(singleLiteralCp);
                             AppendItem(ref single, ref items, ParseQuantifier(atom));
+                            continue;
+                        }
+                        if (IsUnicodeMode && (uint)(singleLiteralCp - 0xD800) <= 0x7FF)
+                        {
+                            FlushPendingChars(ref pendingChars, ref single, ref items, pendingIgnoreCase);
+                            AppendItem(ref single, ref items, CreateAtomFromCodePoint(singleLiteralCp));
                             continue;
                         }
                         if (pendingChars is not null && pendingIgnoreCase != IsIgnoreCase)
@@ -1544,17 +1559,21 @@ public ref struct RegExpParser
         ExpectChar('{');
         var singleCps = new List<CodePointRange>(4);
         HashSet<string>? multiStrings = null;
+        bool anyMultiString = false;
         var sb = new StringBuilder(8);
 
         while (true)
         {
             sb.Clear();
             int cpCount = 0;
-            int lastCp = 0;
+            int lastCp = -1;
+            bool hasUnmatchableSurrogatePair = false;
 
             while (_pos < _pattern.Length && _pattern[_pos] != '|' && _pattern[_pos] != '}')
             {
                 int cp = ParseVModeClassSetChar();
+                if (lastCp is >= 0xD800 and <= 0xDBFF && cp is >= 0xDC00 and <= 0xDFFF)
+                    hasUnmatchableSurrogatePair = true;
                 lastCp = cp;
                 cpCount++;
                 AppendCodePoint(sb, cp);
@@ -1566,10 +1585,14 @@ public ref struct RegExpParser
             }
             else
             {
-                multiStrings ??= new HashSet<string>(StringComparer.Ordinal);
-                string s = sb.ToString();
-                if (IsIgnoreCase) s = CanonicalizeStringForVSet(s);
-                multiStrings.Add(s);
+                anyMultiString = true;
+                if (!hasUnmatchableSurrogatePair)
+                {
+                    multiStrings ??= new HashSet<string>(StringComparer.Ordinal);
+                    string s = sb.ToString();
+                    if (IsIgnoreCase) s = CanonicalizeStringForVSet(s);
+                    multiStrings.Add(s);
+                }
             }
 
             if (_pos < _pattern.Length && _pattern[_pos] == '|')
@@ -1590,7 +1613,7 @@ public ref struct RegExpParser
         {
             Ranges = ranges,
             MultiStrings = multiStrings,
-            MayContainStrings = multiStrings is { Count: > 0 }
+            MayContainStrings = anyMultiString
         };
     }
 

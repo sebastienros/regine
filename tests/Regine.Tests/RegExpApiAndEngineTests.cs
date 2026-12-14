@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Regine.Analysis;
 using Xunit;
 
 namespace Regine.Tests;
@@ -666,5 +667,330 @@ public class RegExpApiAndEngineTests
         Assert.True(re.IsMatch("a.b+c*(d)[e]?$^\\/|"));
         Assert.False(re.IsMatch("axb+c"));
         Assert.StartsWith("\\x61", escaped);
+    }
+
+    [Fact]
+    public void EscapedAndRawLoneSurrogatesRemainSeparateInUnicodeModes()
+    {
+        const string frog = "\U0001F438"; // \uD83D\uDC38
+        const string xFrog = "x\U0001F438";
+        var modes = new[]
+        {
+            new RegExpOptions { UseCache = false },
+            new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false },
+            new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false },
+        };
+
+        // Mixed escaped+raw, raw+escaped, and \u{...} lone surrogates MUST NOT pair in /u or /v modes
+        string[] nonPairingPatterns =
+        [
+            "\\uD83D\uDC38",
+            "\\uD83D\uDC38|zz",
+            "\uD83D\\uDC38",
+            "\uD83D\\u{DC38}",
+            "\\u{D83D}\uDC38",
+            "\\u{D83D}\\u{DC38}",
+            "\\u{D83D}\\uDC38",
+            "\\uD83D\\u{DC38}",
+        ];
+
+        foreach (var opts in modes)
+        {
+            foreach (string flag in new[] { "u", "v" })
+            {
+                foreach (string pat in nonPairingPatterns)
+                {
+                    var re = new RegExp(pat, flag, opts);
+                    Assert.Null(re.Exec(frog));
+                    Assert.False(re.IsMatch(frog));
+                }
+
+                // Preceded by plain literal 'x'
+                var xRe = new RegExp("x\\uD83D\uDC38", flag, opts);
+                Assert.Null(xRe.Exec(xFrog));
+                Assert.False(xRe.IsMatch(xFrog));
+
+                // Alternation still matches second branch
+                var altRe = new RegExp("\\uD83D\uDC38|zz", flag, opts);
+                Assert.Equal("zz", altRe.Exec("zz")?.Value);
+
+                // Raw surrogate pair and double \uXXXX escape DO form a surrogate pair matching frog
+                Assert.Equal(frog, new RegExp("\uD83D\uDC38", flag, opts).Exec(frog)?.Value);
+                Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", flag, opts).Exec(frog)?.Value);
+
+                // Quantified mixed lone surrogates
+                var q1 = new RegExp("\\uD83D\uDC38?", flag, opts);
+                Assert.Null(q1.Exec(frog));
+                Assert.Equal("\uD83D", q1.Exec("\uD83D")?.Value);
+                Assert.Equal("\uD83D", q1.Exec("\uD83Dx")?.Value);
+
+                var q2 = new RegExp("\uD83D\\uDC38?", flag, opts);
+                Assert.Null(q2.Exec(frog));
+                Assert.Equal("\uD83D", q2.Exec("\uD83D")?.Value);
+
+                // Quantified combined \uXXXX\uYYYY pair quantifies the entire astral code point
+                var qPair = new RegExp("\\uD83D\\uDC38?", flag, opts);
+                Assert.Equal(frog, qPair.Exec(frog)?.Value);
+                Assert.Equal("", qPair.Exec("\uD83D")?.Value);
+            }
+
+            // /v \q{...} string set with mixed lone surrogates must not match frog, while double \uXXXX does
+            Assert.Null(new RegExp("[\\q{\\uD83D\uDC38}]", "v", opts).Exec(frog));
+            Assert.Equal(frog, new RegExp("[\\q{\\uD83D\\uDC38}]", "v", opts).Exec(frog)?.Value);
+            Assert.Throws<RegExpSyntaxException>(() => new RegExp("[^\\q{\\uD83D\uDC38}]", "v", opts));
+
+            // Non-unicode mode: code-unit semantics match frog in all forms
+            Assert.Equal(frog, new RegExp("\\uD83D\uDC38", "", opts).Exec(frog)?.Value);
+            Assert.Equal(xFrog, new RegExp("x\\uD83D\uDC38", "", opts).Exec(xFrog)?.Value);
+            Assert.Equal(frog, new RegExp("\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
+            Assert.Equal(frog, new RegExp("\uD83D\uDC38", "", opts).Exec(frog)?.Value);
+            Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
+        }
+    }
+
+    [Fact]
+    public void DeferredTimeoutStillBoundsCatastrophicLookaroundsAndMultiMatchSpecialized()
+    {
+        string evilA = new string('a', 32) + "b";
+        string evilNoB = new string('a', 32) + "c";
+
+        foreach (var timeout in new[] { TimeSpan.FromTicks(1), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(50) })
+        {
+            foreach (string pat in new[] { @"^((?=a)a+)+b$", @"^(?:(?=a)a|a)*b" })
+            {
+                var re = new RegExp(pat, "", new RegExpOptions { MatchTimeout = timeout, UseCache = false });
+                var sw = Stopwatch.StartNew();
+                Assert.Throws<RegExpMatchTimeoutException>(() => re.IsMatch(evilNoB));
+                sw.Stop();
+                Assert.True(sw.ElapsedMilliseconds < 2000, $"Pattern {pat} with timeout {timeout} took {sw.ElapsedMilliseconds}ms");
+            }
+        }
+
+        // Valid match on same lookaround pattern with generous timeout succeeds
+        Assert.True(new RegExp(@"^((?=a)a+)+b$", "", TimeSpan.FromSeconds(2)).IsMatch(evilA));
+
+        // Specialized matcher multi-match APIs still enforce tight timeouts on large inputs
+        string manyAs = new string('a', 200_000);
+        var specTiny = new RegExp("a", "g", TimeSpan.FromTicks(1));
+        Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Count(manyAs));
+        Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Replace(manyAs, "b"));
+        Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Split(manyAs));
+        Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.MatchAll(manyAs));
+        Assert.Throws<RegExpMatchTimeoutException>(() =>
+        {
+            foreach (var _ in specTiny.EnumerateMatches(manyAs)) { }
+        });
+
+        // Short calls with finite timeout (e.g. 10s) stay zero-allocation on hot Span APIs
+        var email10s = new RegExp(@"^[a-zA-Z0-9\-\._]+@[a-zA-Z0-9\-_]+(\.?[a-zA-Z0-9\-_]*)\.[a-zA-Z]{2,3}$", "", TimeSpan.FromSeconds(10));
+        var lit10s = new RegExp(@"mac\.com", "", TimeSpan.FromSeconds(10));
+        for (int i = 0; i < 6; i++)
+        {
+            _ = email10s.IsMatch("alice@mac.com".AsSpan());
+            _ = lit10s.IsMatch("alice@mac.com".AsSpan());
+            _ = lit10s.TryMatch("alice@mac.com".AsSpan(), out _);
+        }
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 200; i++)
+        {
+            Assert.True(email10s.IsMatch("alice@mac.com".AsSpan()));
+            Assert.False(email10s.IsMatch("alice(at)mac.com".AsSpan()));
+            Assert.True(lit10s.IsMatch("alice@mac.com".AsSpan()));
+            Assert.True(lit10s.TryMatch("alice@mac.com".AsSpan(), out _));
+        }
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    [Fact]
+    public void PrefilterRankingOptimizesDnaAndTagCloudPatterns()
+    {
+        // 1. SunSpider regexp-dna: 2-char leading prefixes upgrade to 5-char BoundedInnerMultiLiteral
+        var dna1 = new RegExp("ag[act]gtaaa|tttac[agt]ct", "ig", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        var dna2 = new RegExp("agggt[cgt]aa|tt[acg]accct", "ig", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        Assert.Equal(PrefilterKind.BoundedInnerMultiLiteral, dna1.PrefilterKind);
+        Assert.Equal(PrefilterKind.BoundedInnerMultiLiteral, dna2.PrefilterKind);
+        Assert.True(dna1.IsTier1Compiled);
+        Assert.True(dna2.IsTier1Compiled);
+
+        string dnaSample = "xxAGAGTAAAyyTTTACACTzzAGGGTCAAwwTTAACCCTqq";
+        Assert.Equal(2, dna1.Count(dnaSample));
+        Assert.Equal(2, dna2.Count(dnaSample));
+        Assert.Equal(
+            new RegExp("ag[act]gtaaa|tttac[agt]ct", "ig", RegExpOptions.Interpreted).Count(dnaSample),
+            dna1.Count(dnaSample));
+        Assert.Equal(
+            new RegExp("agggt[cgt]aa|tt[acg]accct", "ig", RegExpOptions.Interpreted).Count(dnaSample),
+            dna2.Count(dnaSample));
+
+        // 2. SunSpider string-tagcloud bracket pattern: extracts InnerLiteralWithPrefixClass('[') AND compiles to Tier-1 IL
+        var bracketRe = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        var bracketInterp = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+        Assert.Equal(PrefilterKind.InnerLiteralWithPrefixClass, bracketRe.PrefilterKind);
+        Assert.True(bracketRe.IsTier1Compiled);
+
+        string[] bracketInputs =
+        [
+            "[1, 2]",
+            "   [1, 2]",
+            "{\"a\":  [1, 2], \"b\": [ [3]]}",
+            "a:,[1]",
+            "a::  [1]",
+            "abc[1]",
+            "abc   [1]",
+            "  : [ ,  [ [x]",
+            "{\"tag\": \"hello\", \"popularity\": 42}",
+        ];
+        foreach (string inp in bracketInputs)
+        {
+            Assert.Equal(bracketInterp.Replace(inp, ""), bracketRe.Replace(inp, ""));
+            Assert.Equal(bracketInterp.Count(inp), bracketRe.Count(inp));
+        }
+
+        // 3. Non-multiline ^ inside alternation without inner literal: AllowPositionZero avoids pulling \s into LeadingCharClass
+        var altAnchorRe = new RegExp(@"(?:^|:|,)\s*\w+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        var altAnchorInterp = new RegExp(@"(?:^|:|,)\s*\w+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+        Assert.Equal(PrefilterKind.LeadingCharClass, altAnchorRe.PrefilterKind);
+        foreach (string inp in new[] { "foo, bar: baz", "  foo, bar", "x  foo", "!!!foo, bar", "   " })
+        {
+            var expected = altAnchorInterp.MatchAll(inp).Select(m => m.Value).ToArray();
+            var actual = altAnchorRe.MatchAll(inp).Select(m => m.Value).ToArray();
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
+    public void Tier1IlSupportsOptionalCapturesAndDeterministicQuantifiedSequences()
+    {
+        // 1. SunSpider string-tagcloud JSON tokenizer compiles to Tier-1 IL!
+        const string jsonTokPat = @"""[^""\\\n\r]*""|true|false|null|-?\d+(?:\.\d*)?(:?[eE][+\-]?\d+)?";
+        var tokCompiled = new RegExp(jsonTokPat, "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        var tokInterp = new RegExp(jsonTokPat, "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+        Assert.True(tokCompiled.IsTier1Compiled);
+
+        string jsonSample = "[{\"tag\": \"hello\", \"n\": -12.34e+5, \"k\": 42, \"bad\": 12e, \"b\": true, \"f\": false, \"z\": null}]";
+        Assert.Equal(tokInterp.Replace(jsonSample, "]"), tokCompiled.Replace(jsonSample, "]"));
+        tokCompiled.LastIndex = 0;
+        var mExp = tokCompiled.Exec("val: 1.5e-3");
+        Assert.NotNull(mExp);
+        Assert.Equal("1.5e-3", mExp!.Value);
+        Assert.Equal("e-3", mExp[1].Value);
+        tokCompiled.LastIndex = 0;
+        var mNoExp = tokCompiled.Exec("val: 123e");
+        Assert.NotNull(mNoExp);
+        Assert.Equal("123", mNoExp!.Value);
+        Assert.False(mNoExp[1].Success); // Partial exponent failure must undo capture 1!
+
+        // 2. Exact ECMAScript capture-undo & backtrack semantics across optional captures and quantified sequences
+        var cases = new (string Pattern, string Input)[]
+        {
+            (@"(\d+)?\d", "1"),
+            (@"(\d+)?\d", "12"),
+            (@"((a)|b)?a", "a"),
+            (@"((a)|a)?a", "a"),
+            (@"((a)|a)?a", "aa"),
+            (@"(a)??a", "a"),
+            (@"(a)??b", "ab"),
+            (@"(a)?\1", "a"),
+            (@"(a)?\1", "aa"),
+            (@"(a)?\1", ""),
+            (@"(?:(a)?){2}", "ab"),
+            (@"(?:(a)?){2}", "aa"),
+            (@"(?:\s*\[)+", "[ [ ["),
+            (@"(?:\s*\[)+\[", " [["),
+            (@"(?:ab)+ab", "abab"),
+            (@"(?:ab)+ab", "ab"),
+            (@"(?:ab)*ab", "ab"),
+            (@"(?:ab){2,3}ab", "ababab"),
+            (@"(?:ab){2,3}ab", "abab"),
+            (@"(?:[a-z0-9-]+\.)+com", "a.b.com"),
+            (@"((?:\s*\[)+){2}", "[ ["),
+        };
+
+        foreach (var (pat, inp) in cases)
+        {
+            var reIl = new RegExp(pat, "", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+            var reVm = new RegExp(pat, "", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+            Assert.True(reIl.IsTier1Compiled, $"Expected Tier-1 IL compilation for /{pat}/");
+
+            var mIl = reIl.Exec(inp);
+            var mVm = reVm.Exec(inp);
+            if (mVm is null)
+            {
+                Assert.Null(mIl);
+            }
+            else
+            {
+                Assert.NotNull(mIl);
+                Assert.Equal(mVm.Index, mIl!.Index);
+                Assert.Equal(mVm.Value, mIl.Value);
+                Assert.Equal(mVm.GroupCount, mIl.GroupCount);
+                for (int g = 0; g < mVm.GroupCount; g++)
+                {
+                    Assert.Equal(mVm[g].Success, mIl[g].Success);
+                    Assert.Equal(mVm[g].Value, mIl[g].Value);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void FindMatchesBatchesSpecializedAndGeneralPatterns()
+    {
+        Span<RegExpMatchSpan> buf = stackalloc RegExpMatchSpan[4];
+
+        // 1. Single-char literal
+        var rChar = new RegExp("a", "g");
+        int n = rChar.FindMatches("abacadaea".AsSpan(), buf, 0);
+        Assert.Equal(4, n);
+        Assert.Equal(new RegExpMatchSpan(0, 1), buf[0]);
+        Assert.Equal(new RegExpMatchSpan(2, 1), buf[1]);
+        Assert.Equal(new RegExpMatchSpan(4, 1), buf[2]);
+        Assert.Equal(new RegExpMatchSpan(6, 1), buf[3]);
+        n = rChar.FindMatches("abacadaea".AsSpan(), buf, 7);
+        Assert.Equal(1, n);
+        Assert.Equal(new RegExpMatchSpan(8, 1), buf[0]);
+
+        // 2. Multi-char literal
+        var rLit = new RegExp("ab", "g");
+        n = rLit.FindMatches("xxab_ab_ab".AsSpan(), buf, 0);
+        Assert.Equal(3, n);
+        Assert.Equal(new RegExpMatchSpan(2, 2), buf[0]);
+        Assert.Equal(new RegExpMatchSpan(5, 2), buf[1]);
+        Assert.Equal(new RegExpMatchSpan(8, 2), buf[2]);
+
+        // 3. \b\w+\b with short gaps, long gaps (>16), long runs (>24), and mid-word startIndex
+        var rWord = new RegExp(@"\b\w+\b", "g");
+        string longGap = new string(' ', 25);
+        string longWord = new string('z', 30);
+        string text = $"a=bc+def{longGap}{longWord}!";
+        n = rWord.FindMatches(text.AsSpan(), buf, 0);
+        Assert.Equal(4, n);
+        Assert.Equal("a", text.Substring(buf[0].Index, buf[0].Length));
+        Assert.Equal("bc", text.Substring(buf[1].Index, buf[1].Length));
+        Assert.Equal("def", text.Substring(buf[2].Index, buf[2].Length));
+        Assert.Equal(longWord, text.Substring(buf[3].Index, buf[3].Length));
+        // Mid-word startIndex=3 inside "bc" must skip "c" and match "def"
+        n = rWord.FindMatches(text.AsSpan(), buf, 3);
+        Assert.Equal(2, n);
+        Assert.Equal("def", text.Substring(buf[0].Index, buf[0].Length));
+        Assert.Equal(longWord, text.Substring(buf[1].Index, buf[1].Length));
+
+        // 4. Stops immediately after an empty match
+        var rEmpty = new RegExp("a*", "g");
+        n = rEmpty.FindMatches("baaa".AsSpan(), buf, 0);
+        Assert.Equal(1, n);
+        Assert.Equal(new RegExpMatchSpan(0, 0), buf[0]);
+        n = rEmpty.FindMatches("baaa".AsSpan(), buf, 1);
+        Assert.Equal(2, n);
+        Assert.Equal(new RegExpMatchSpan(1, 3), buf[0]);
+        Assert.Equal(new RegExpMatchSpan(4, 0), buf[1]);
+
+        // 5. General (non-specialized) pattern with capture group
+        var rGen = new RegExp(@"id=(\d+)", "g");
+        n = rGen.FindMatches("id=1 id=22 id=333".AsSpan(), buf, 0);
+        Assert.Equal(3, n);
+        Assert.Equal(new RegExpMatchSpan(0, 4), buf[0]);
+        Assert.Equal(new RegExpMatchSpan(5, 5), buf[1]);
+        Assert.Equal(new RegExpMatchSpan(11, 6), buf[2]);
     }
 }
