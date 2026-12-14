@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Regine/Regine.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Regine.Tests/Regine.Tests.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj" />
+  </Folder>
+</Solution>

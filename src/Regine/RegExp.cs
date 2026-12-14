@@ -1,0 +1,1030 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Regine.Analysis;
+using Regine.Bytecode;
+using Regine.Compiler;
+using Regine.FastPaths;
+using Regine.Linear;
+using Regine.Parser;
+
+namespace Regine;
+
+/// <summary>
+/// Immutable, thread-safe compiled RegExp core (shared across Regine instances &amp; cached by RegExpCache).
+/// Orchestrates all 4 execution engines:
+///   1. Zero-Compile Specialized SIMD Fast Paths (Literal, MultiLiteral SearchValues, CharClassRun)
+///   2. Tier-0 Irregexp Bytecode VM (instant cold first run!)
+///   3. Tier-1 DynamicMethod IL JIT (automatic tier-up on repeated runs!)
+///   4. Non-Backtracking Linear-Time Engine (Lazy DFA / PikeVM ReDoS fallback!)
+/// </summary>
+internal sealed class CompiledRegExpCore
+{
+    public readonly string Source;
+    public readonly RegExpFlags Flags;
+    public readonly AnalyzedRegExp Analyzed;
+    public readonly SpecializedMatcher? Specialized;
+    public readonly BytecodeProgram? Bytecode;
+    public readonly int CaptureCount;
+    public readonly int BacktrackBudget;
+    public readonly RegExpExecutionMode Mode;
+    public readonly int TierUpThreshold;
+    public readonly bool DisableIlCompilation;
+    public readonly int MaxIlExpandedNodes;
+    public readonly bool IsCached;
+
+    // Tier-1 JIT state (lazily populated on tier-up or eagerly in Compiled mode; atomically swapped/evicted via single reference)
+    private volatile CompiledIlArtifact? _jitArtifact;
+    private int _ticks;
+    private int _tierUpState; // 0 = not started, 1 = compiling/done, 2 = ineligible
+
+    // Optional test/benchmark override to exercise the !RuntimeFeature.IsDynamicCodeSupported (NativeAOT) code path on JIT runtimes.
+    internal static bool DisableDynamicCodeForTesting;
+
+    // Linear engine (lazily populated on ReDoS fallback, ambiguous nested quantifiers, IL-ineligible/AOT IsMatch, or Linear mode)
+    private volatile LinearEngine? _linearEngine;
+    private volatile bool _preferLinear;
+    private volatile bool _useLinearForIsMatch;
+    private bool _linearAttempted;
+
+    private CompiledRegExpCore(
+        string source,
+        RegExpFlags flags,
+        AnalyzedRegExp analyzed,
+        SpecializedMatcher? specialized,
+        BytecodeProgram? bytecode,
+        RegExpOptions options,
+        bool isCached)
+    {
+        Source = source;
+        Flags = flags;
+        Analyzed = analyzed;
+        Specialized = specialized;
+        Bytecode = bytecode;
+        CaptureCount = analyzed.Parsed.CaptureCount;
+        BacktrackBudget = options.BacktrackBudget;
+        Mode = options.ExecutionMode;
+        TierUpThreshold = options.TierUpThreshold;
+        DisableIlCompilation = options.DisableIlCompilation;
+        MaxIlExpandedNodes = options.MaxIlExpandedNodes;
+        IsCached = isCached;
+
+        if (specialized is null)
+        {
+            if (options.ExecutionMode == RegExpExecutionMode.Compiled)
+            {
+                TryTierUpToIl();
+            }
+            else if (options.ExecutionMode == RegExpExecutionMode.Linear
+                || (options.ExecutionMode == RegExpExecutionMode.AutoTierUp && analyzed.HasAmbiguousNestedQuantifier))
+            {
+                _linearEngine = LinearEngine.TryCompile(analyzed);
+                _linearAttempted = true;
+                if (_linearEngine is not null)
+                    _preferLinear = true;
+            }
+        }
+    }
+
+    public static CompiledRegExpCore Create(string pattern, RegExpFlags flags, RegExpOptions options, bool isCached = false)
+    {
+        options = options.NormalizeAndValidate();
+
+        var parsed = RegExpParser.Parse(pattern.AsSpan(), flags);
+        var analyzed = RegExpAnalyzer.Analyze(parsed);
+
+        SpecializedMatcher? specialized = null;
+        BytecodeProgram? bytecode = null;
+
+        if (options.ExecutionMode != RegExpExecutionMode.Linear)
+        {
+            specialized = SpecializedMatcher.TryCreate(analyzed);
+        }
+
+        if (specialized is null)
+        {
+            // Bytecode compilation is ultra-fast (~2-10us) and serves both Tier-0 and fallback for IL-ineligible patterns
+            bytecode = BytecodeCompiler.Compile(analyzed);
+        }
+
+        return new CompiledRegExpCore(pattern, flags, analyzed, specialized, bytecode, options, isCached);
+    }
+
+    public bool IsTier1Compiled => _jitArtifact is not null;
+
+    internal void EvictIl(CompiledIlArtifact expected)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _jitArtifact, null, expected), expected))
+        {
+            Interlocked.Exchange(ref _ticks, 0);
+            Interlocked.Exchange(ref _tierUpState, 0);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTierUpToIl()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
+            return;
+
+        if (!DisableIlCompilation && MaxIlExpandedNodes > 0
+            && (!IsCached || RegExpCache.IlMaxSize > 0)
+            && RuntimeFeature.IsDynamicCodeSupported && !DisableDynamicCodeForTesting)
+        {
+            CompiledIlArtifact? compiled = IsCached
+                ? RegExpCache.TryGetCachedIl(Source, Flags, MaxIlExpandedNodes, this)
+                : null;
+
+            bool fromIlCache = compiled is not null;
+            compiled ??= IlCompiler.TryCompile(Analyzed, MaxIlExpandedNodes);
+
+            if (compiled is not null)
+            {
+                _jitArtifact = compiled;
+                if (IsCached && !fromIlCache)
+                {
+                    RegExpCache.StoreCachedIl(Source, Flags, MaxIlExpandedNodes, compiled, this);
+                }
+                return;
+            }
+        }
+
+        _tierUpState = 2;
+        // NativeAOT (!IsDynamicCodeSupported), DisableIlCompilation, or IL-ineligible backtracking pattern:
+        // if LazyDfa-supported, promote IsMatch to the pre-multiplied O(n) Lazy DFA!
+        // (Deterministic bytecode already runs faster via zero-stackalloc SIMD superinstructions.)
+        if (Bytecode is not { IsDeterministic: true }
+            && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
+        {
+            _useLinearForIsMatch = true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private LinearEngine? GetOrBuildLinearEngine()
+    {
+        if (_linearEngine is not null) return _linearEngine;
+        if (_linearAttempted) return null;
+        _linearAttempted = true;
+        var engine = LinearEngine.TryCompile(Analyzed);
+        _linearEngine = engine;
+        return engine;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal void ThrowTimeout(TimeSpan timeout) =>
+        throw new RegExpMatchTimeoutException(Source, timeout);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Execute(
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        long deadlineTicks = 0,
+        TimeSpan matchTimeout = default)
+    {
+        // Engine 1: Zero-compile specialized SIMD fast paths (instant first run & peak repeated speed!)
+        if (Specialized is not null)
+        {
+            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                ThrowTimeout(matchTimeout);
+
+            if (Specialized.TryFindMatch(text, startIndex, sticky, out int s, out int e))
+            {
+                captureRegisters[0] = s;
+                captureRegisters[1] = e;
+                return true;
+            }
+            return false;
+        }
+
+        // Engine 4 (Linear Mode or promoted ReDoS-safe pattern): Lazy DFA / PikeVM
+        if (_preferLinear && _linearEngine is not null)
+        {
+            var linStatus = _linearEngine.TryMatch(text, startIndex, sticky, captureRegisters, deadlineTicks);
+            if (linStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return linStatus == MatchStatus.Matched;
+        }
+
+        // Engine 3: Tier-1 DynamicMethod IL JIT (if already tiered up!)
+        var jit = _jitArtifact;
+        if (jit is not null)
+        {
+            var res = jit.Resources;
+            Span<int> btBuf = res.NeedsBacktrack ? stackalloc int[64] : default;
+            var status = jit.Delegate(text, startIndex, sticky, captureRegisters, res, BacktrackBudget, btBuf, deadlineTicks);
+            if (status == MatchStatus.Matched) return true;
+            if (status == MatchStatus.NoMatch) return false;
+            if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
+        }
+
+        // Auto Tier-Up tick counter (just like V8's RegExp ticks!)
+        if (Mode == RegExpExecutionMode.AutoTierUp && _tierUpState == 0)
+        {
+            int ticks = Interlocked.Increment(ref _ticks);
+            if (ticks > TierUpThreshold)
+            {
+                TryTierUpToIl();
+                jit = _jitArtifact;
+                if (jit is not null)
+                {
+                    var res = jit.Resources;
+                    Span<int> btBuf = res.NeedsBacktrack ? stackalloc int[64] : default;
+                    var status = jit.Delegate(text, startIndex, sticky, captureRegisters, res, BacktrackBudget, btBuf, deadlineTicks);
+                    if (status == MatchStatus.Matched) return true;
+                    if (status == MatchStatus.NoMatch) return false;
+                    if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+                    return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
+                }
+            }
+        }
+
+        // Engine 2: Tier-0 Irregexp Bytecode VM
+        var vmStatus = BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, captureRegisters, BacktrackBudget, deadlineTicks);
+        if (vmStatus == MatchStatus.Matched) return true;
+        if (vmStatus == MatchStatus.NoMatch) return false;
+        if (vmStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+        return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsMatchFast(
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        long deadlineTicks = 0,
+        TimeSpan matchTimeout = default)
+    {
+        if (Specialized is not null)
+        {
+            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                ThrowTimeout(matchTimeout);
+            return Specialized.IsMatchFast(text, startIndex, sticky);
+        }
+
+        if ((_preferLinear || _useLinearForIsMatch) && _linearEngine is not null)
+        {
+            var linStatus = _linearEngine.IsMatch(text, startIndex, sticky, deadlineTicks);
+            if (linStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return linStatus == MatchStatus.Matched;
+        }
+
+        if (_jitArtifact is null && Bytecode is { IsDeterministic: true }
+            && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
+                || DisableIlCompilation || MaxIlExpandedNodes <= 0
+                || !RuntimeFeature.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+        {
+            var detStatus = BytecodeInterpreter.IsMatchDeterministic(Bytecode, text, startIndex, sticky, deadlineTicks);
+            if (detStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return detStatus == MatchStatus.Matched;
+        }
+
+        int regLen = (CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        return Execute(text, startIndex, sticky, regs, deadlineTicks, matchTimeout);
+    }
+
+    public int CountMatchesFast(
+        ReadOnlySpan<char> text,
+        int startIndex,
+        long deadlineTicks = 0,
+        TimeSpan matchTimeout = default)
+    {
+        if (Specialized is not null)
+        {
+            if (deadlineTicks == 0)
+                return Specialized.CountMatches(text, startIndex);
+
+            int specCount = 0;
+            int spPos = startIndex;
+            int spLen = text.Length;
+            bool spUni = Flags.IsUnicodeMode();
+            while (spPos <= spLen)
+            {
+                if ((specCount & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                    ThrowTimeout(matchTimeout);
+                if (!Specialized.TryFindMatch(text, spPos, sticky: false, out int s, out int e))
+                    break;
+                specCount++;
+                spPos = e == s ? AdvanceStringIndex(text, e, spUni) : e;
+            }
+            return specCount;
+        }
+
+        // When dynamic IL isn't active (NativeAOT / !IsDynamicCodeSupported, DisableIlCompilation, Interpreted, or IL-ineligible),
+        // run BytecodeInterpreter.CountMatches directly to reuse stack buffers across the entire haystack!
+        if (!_preferLinear && _jitArtifact is null
+            && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
+                || DisableIlCompilation || MaxIlExpandedNodes <= 0
+                || !RuntimeFeature.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+        {
+            int bcCount = BytecodeInterpreter.CountMatches(Bytecode!, text, startIndex, BacktrackBudget, deadlineTicks);
+            if (bcCount >= 0) return bcCount;
+            if (bcCount == -2) ThrowTimeout(matchTimeout);
+        }
+
+        int regLen = (CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        int count = 0;
+        int pos = startIndex;
+        int len = text.Length;
+        bool unicodeMode = Flags.IsUnicodeMode();
+
+        while (pos <= len)
+        {
+            if (deadlineTicks != 0 && (count & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                ThrowTimeout(matchTimeout);
+            if (!Execute(text, pos, sticky: false, regs, deadlineTicks, matchTimeout))
+                break;
+            count++;
+            int s = regs[0];
+            int e = regs[1];
+            pos = e == s ? AdvanceStringIndex(text, e, unicodeMode) : e;
+        }
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool ExecuteLinearFallback(
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        long deadlineTicks,
+        TimeSpan matchTimeout)
+    {
+        if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            ThrowTimeout(matchTimeout);
+
+        // Backtrack limit exceeded -> seamlessly switch to O(m*n) Linear Engine (like V8's ReDoS fallback!)
+        var linear = GetOrBuildLinearEngine();
+        if (linear is not null)
+        {
+            _preferLinear = true;
+            var linStatus = linear.TryMatch(text, startIndex, sticky, captureRegisters, deadlineTicks);
+            if (linStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return linStatus == MatchStatus.Matched;
+        }
+
+        // If pattern has backreferences/lookarounds (not linear-eligible), re-run without backtrack cap (still bounded by deadlineTicks!)
+        var vmStatus = BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, captureRegisters, backtrackBudget: 0, deadlineTicks);
+        if (vmStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+        return vmStatus == MatchStatus.Matched;
+    }
+
+    /// <summary>
+    /// ECMA-262 22.2.7.1 AdvanceStringIndex(S, index, unicode).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AdvanceStringIndex(ReadOnlySpan<char> text, int index, bool unicode)
+    {
+        if (!unicode || index + 1 >= text.Length) return index + 1;
+        if (char.IsHighSurrogate(text[index]) && char.IsLowSurrogate(text[index + 1]))
+            return index + 2;
+        return index + 1;
+    }
+}
+
+/// <summary>
+/// Full ECMAScript (ES2025 + Annex B) / V8-compatible Regular Expression Engine for .NET 10 and .NET 11.
+/// Combines zero-compile SIMD fast paths, Tier-0 Irregexp Bytecode VM, Tier-1 DynamicMethod IL JIT,
+/// and a non-backtracking linear-time Lazy DFA / PikeVM fallback.
+/// </summary>
+public sealed class RegExp
+{
+    /// <summary>Sentinel value indicating no evaluation timeout (<see cref="Timeout.InfiniteTimeSpan"/>).</summary>
+    public static readonly TimeSpan InfiniteMatchTimeout = Timeout.InfiniteTimeSpan;
+
+    private readonly CompiledRegExpCore _core;
+    private readonly SpecializedMatcher? _specialized;
+    private readonly bool _global;
+    private readonly bool _sticky;
+    private readonly TimeSpan _matchTimeout;
+    private readonly long _matchTimeoutStopwatchTicks; // 0 when infinite (zero overhead!)
+
+    /// <summary>
+    /// ECMAScript `lastIndex` state for global (`g`) and sticky (`y`) flags.
+    /// </summary>
+    public int LastIndex { get; set; }
+
+    public string Source => _core.Source;
+    public RegExpFlags Flags => _core.Flags;
+    public string FlagsString => _core.Flags.ToCanonicalString();
+    public bool Global => _global;
+    public bool IgnoreCase => (_core.Flags & RegExpFlags.IgnoreCase) != 0;
+    public bool Multiline => (_core.Flags & RegExpFlags.Multiline) != 0;
+    public bool Sticky => _sticky;
+    public bool Unicode => (_core.Flags & RegExpFlags.Unicode) != 0;
+    public bool DotAll => (_core.Flags & RegExpFlags.DotAll) != 0;
+    public bool HasIndices => (_core.Flags & RegExpFlags.HasIndices) != 0;
+    public bool UnicodeSets => (_core.Flags & RegExpFlags.UnicodeSets) != 0;
+    public int CaptureCount => _core.CaptureCount;
+    public TimeSpan MatchTimeout => _matchTimeout;
+    public bool DisableIlCompilation => _core.DisableIlCompilation;
+    /// <summary>
+    /// Returns true if the current runtime supports dynamic IL emission (<see cref="RuntimeFeature.IsDynamicCodeSupported"/>).
+    /// When false (e.g. NativeAOT), Regine automatically runs on Specialized SIMD + Bytecode VM + Lazy DFA.
+    /// </summary>
+    public static bool IsDynamicCodeSupported => RuntimeFeature.IsDynamicCodeSupported && !CompiledRegExpCore.DisableDynamicCodeForTesting;
+
+    public bool IsTier1Compiled => _core.IsTier1Compiled;
+    public PrefilterKind PrefilterKind => _core.Analyzed.Prefilter.Kind;
+
+    private RegExp(CompiledRegExpCore core, TimeSpan matchTimeout)
+    {
+        _core = core;
+        _specialized = core.Specialized;
+        _global = (core.Flags & RegExpFlags.Global) != 0;
+        _sticky = (core.Flags & RegExpFlags.Sticky) != 0;
+        _matchTimeout = matchTimeout;
+        _matchTimeoutStopwatchTicks = ToStopwatchTicks(matchTimeout);
+    }
+
+    public RegExp(string pattern, string flags = "")
+        : this(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), RegExpOptions.Default)
+    {
+    }
+
+    public RegExp(string pattern, RegExpFlags flags)
+        : this(pattern, flags, RegExpOptions.Default)
+    {
+    }
+
+    public RegExp(string pattern, string flags, TimeSpan matchTimeout)
+        : this(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), new RegExpOptions { MatchTimeout = matchTimeout })
+    {
+    }
+
+    public RegExp(string pattern, RegExpFlags flags, TimeSpan matchTimeout)
+        : this(pattern, flags, new RegExpOptions { MatchTimeout = matchTimeout })
+    {
+    }
+
+    public RegExp(string pattern, string flags, RegExpOptions options)
+        : this(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), options)
+    {
+    }
+
+    public RegExp(string pattern, RegExpFlags flags, RegExpOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        options = options.NormalizeAndValidate();
+        ValidatePatternAndFlags(pattern, flags, options);
+
+        _core = options.UseCache
+            ? RegExpCache.GetOrCompile(pattern, flags, options)
+            : CompiledRegExpCore.Create(pattern, flags, options, isCached: false);
+        _specialized = _core.Specialized;
+        _global = (flags & RegExpFlags.Global) != 0;
+        _sticky = (flags & RegExpFlags.Sticky) != 0;
+        _matchTimeout = options.MatchTimeout;
+        _matchTimeoutStopwatchTicks = ToStopwatchTicks(options.MatchTimeout);
+    }
+
+    private static void ValidatePatternAndFlags(string pattern, RegExpFlags flags, RegExpOptions options)
+    {
+        if ((flags & (RegExpFlags.Unicode | RegExpFlags.UnicodeSets)) == (RegExpFlags.Unicode | RegExpFlags.UnicodeSets))
+            throw new RegExpSyntaxException("Flags 'u' and 'v' cannot be used together.");
+        if (options.MaxPatternLength > 0 && pattern.Length > options.MaxPatternLength)
+            throw new RegExpSyntaxException($"Pattern length {pattern.Length} exceeds configured MaxPatternLength ({options.MaxPatternLength}).");
+    }
+
+    private static long ToStopwatchTicks(TimeSpan timeout)
+    {
+        if (timeout == InfiniteMatchTimeout) return 0;
+        double ticks = timeout.TotalSeconds * Stopwatch.Frequency;
+        if (ticks >= long.MaxValue / 2) return long.MaxValue / 2;
+        return Math.Max(1L, (long)ticks);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long ComputeDeadlineTicks()
+    {
+        long ticks = _matchTimeoutStopwatchTicks;
+        if (ticks == 0) return 0;
+        long d = Stopwatch.GetTimestamp() + ticks;
+        return d == 0 ? 1 : d;
+    }
+
+    /// <summary>
+    /// Creates a <see cref="RegExp"/> reusing compiled structures from <see cref="RegExpCache"/>
+    /// (analogous to V8's CompilationCacheRegExp for repeated pattern usage).
+    /// </summary>
+    public static RegExp Compile(string pattern, string flags = "") =>
+        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), RegExpOptions.Default);
+
+    public static RegExp Compile(string pattern, RegExpFlags flags) =>
+        Compile(pattern, flags, RegExpOptions.Default);
+
+    public static RegExp Compile(string pattern, string flags, TimeSpan matchTimeout) =>
+        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), new RegExpOptions { MatchTimeout = matchTimeout });
+
+    public static RegExp Compile(string pattern, string flags, RegExpOptions options) =>
+        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), options);
+
+    public static RegExp Compile(string pattern, RegExpFlags flags, RegExpOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        options = options.NormalizeAndValidate();
+        ValidatePatternAndFlags(pattern, flags, options);
+        var core = RegExpCache.GetOrCompile(pattern, flags, options);
+        return new RegExp(core, options.MatchTimeout);
+    }
+
+    // ---- Zero-Allocation Stateless Span APIs (Modern .NET!) ----
+
+    /// <summary>
+    /// Stateless zero-allocation boolean match test over a <see cref="ReadOnlySpan{T}"/>.
+    /// Does not read or modify <see cref="LastIndex"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsMatch(ReadOnlySpan<char> input, int startIndex = 0)
+    {
+        if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+            return _specialized.IsMatchFast(input, startIndex, _sticky);
+        return _core.IsMatchFast(input, startIndex, _sticky, ComputeDeadlineTicks(), _matchTimeout);
+    }
+
+    /// <summary>
+    /// Stateless zero-allocation span match returning start index and length.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryMatch(ReadOnlySpan<char> input, out RegExpMatchSpan match, int startIndex = 0)
+    {
+        if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+        {
+            if (_specialized.TryFindMatch(input, startIndex, _sticky, out int s, out int e))
+            {
+                match = new RegExpMatchSpan(s, e - s);
+                return true;
+            }
+            match = default;
+            return false;
+        }
+        int regLen = (_core.CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        if (_core.Execute(input, startIndex, _sticky, regs, ComputeDeadlineTicks(), _matchTimeout))
+        {
+            match = new RegExpMatchSpan(regs[0], regs[1] - regs[0]);
+            return true;
+        }
+        match = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Stateless zero-allocation span match that also fills caller-provided capture registers [start0, end0, start1, end1, ...].
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryMatch(ReadOnlySpan<char> input, Span<int> captureRegisters, int startIndex = 0)
+    {
+        return _core.Execute(input, startIndex, Sticky, captureRegisters, ComputeDeadlineTicks(), _matchTimeout);
+    }
+
+    /// <summary>
+    /// Counts all non-overlapping matches in <paramref name="input"/> without allocating any match objects.
+    /// </summary>
+    public int Count(ReadOnlySpan<char> input, int startIndex = 0) =>
+        _core.CountMatchesFast(input, startIndex, ComputeDeadlineTicks(), _matchTimeout);
+
+    /// <summary>
+    /// Zero-allocation ref-struct enumerator over all non-overlapping matches in <paramref name="input"/>.
+    /// </summary>
+    public ValueMatchEnumerator EnumerateMatches(ReadOnlySpan<char> input, int startIndex = 0) =>
+        new(_core, input, startIndex, ComputeDeadlineTicks(), _matchTimeout);
+
+    // ---- Standard ECMAScript RegExp.prototype APIs ----
+
+    /// <summary>
+    /// ECMAScript RegExp.prototype.test(str) — respects and updates <see cref="LastIndex"/> when `g` or `y` is set.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Test(string input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (!_global && !_sticky)
+        {
+            if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+                return _specialized.IsMatchFast(input.AsSpan(), 0, sticky: false);
+            return _core.IsMatchFast(input.AsSpan(), 0, sticky: false, ComputeDeadlineTicks(), _matchTimeout);
+        }
+        return TestStateful(input.AsSpan());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Test(ReadOnlySpan<char> input)
+    {
+        if (!_global && !_sticky)
+        {
+            if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+                return _specialized.IsMatchFast(input, 0, sticky: false);
+            return _core.IsMatchFast(input, 0, sticky: false, ComputeDeadlineTicks(), _matchTimeout);
+        }
+        return TestStateful(input);
+    }
+
+    private bool TestStateful(ReadOnlySpan<char> input)
+    {
+        int startIndex = Math.Max(0, LastIndex);
+        if (startIndex > input.Length)
+        {
+            LastIndex = 0;
+            return false;
+        }
+
+        int regLen = (_core.CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        if (_core.Execute(input, startIndex, _sticky, regs, ComputeDeadlineTicks(), _matchTimeout))
+        {
+            LastIndex = regs[1];
+            return true;
+        }
+
+        LastIndex = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// ECMAScript RegExp.prototype.exec(str) — respects and updates <see cref="LastIndex"/> when `g` or `y` is set.
+    /// </summary>
+    public RegExpMatch? Exec(string input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        bool global = Global;
+        bool sticky = Sticky;
+        int startIndex = (global || sticky) ? Math.Max(0, LastIndex) : 0;
+
+        if (startIndex > input.Length)
+        {
+            if (global || sticky) LastIndex = 0;
+            return null;
+        }
+
+        long deadlineTicks = ComputeDeadlineTicks();
+        if (_core.CaptureCount == 0)
+        {
+            Span<int> regs2 = stackalloc int[2];
+            if (_core.Execute(input.AsSpan(), startIndex, sticky, regs2, deadlineTicks, _matchTimeout))
+            {
+                if (global || sticky) LastIndex = regs2[1];
+                return new RegExpMatch(input, regs2[0], regs2[1], HasIndices);
+            }
+            if (global || sticky) LastIndex = 0;
+            return null;
+        }
+
+        int[] regs = new int[(_core.CaptureCount + 1) * 2];
+        if (_core.Execute(input.AsSpan(), startIndex, sticky, regs, deadlineTicks, _matchTimeout))
+        {
+            if (global || sticky) LastIndex = regs[1];
+            return new RegExpMatch(
+                input,
+                regs,
+                _core.Analyzed.Parsed.NamedCaptures,
+                _core.Analyzed.Parsed.CaptureNamesByIndex,
+                HasIndices);
+        }
+
+        if (global || sticky) LastIndex = 0;
+        return null;
+    }
+
+    /// <summary>
+    /// ES2025 RegExp.escape(S) — escapes a string so it can be safely used as a literal pattern in any RegExp (including /u, /v, and character classes).
+    /// </summary>
+    public static string Escape(string input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (input.Length == 0) return string.Empty;
+
+        var sb = new StringBuilder(input.Length + 8);
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (i == 0 && ((uint)(c - '0') <= 9 || (uint)((c | 0x20) - 'a') <= 25))
+            {
+                sb.Append($"\\x{(int)c:x2}");
+                continue;
+            }
+
+            switch (c)
+            {
+                case '^': case '$': case '\\': case '.': case '*': case '+': case '?':
+                case '(': case ')': case '[': case ']': case '{': case '}': case '|': case '/':
+                    sb.Append('\\');
+                    sb.Append(c);
+                    break;
+                case '\t': sb.Append("\\t"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\v': sb.Append("\\v"); break;
+                case '\f': sb.Append("\\f"); break;
+                case '\r': sb.Append("\\r"); break;
+                case ',': case '-': case '=': case '<': case '>': case '#': case '&':
+                case '!': case '%': case ':': case ';': case '@': case '~': case '\'':
+                case '`': case '"': case ' ':
+                    sb.Append($"\\x{(int)c:x2}");
+                    break;
+                default:
+                    if (char.IsSurrogate(c) || global::Regine.Unicode.UnicodeData.IsWhiteSpace(c))
+                    {
+                        if (c < 0x100) sb.Append($"\\x{(int)c:x2}");
+                        else sb.Append($"\\u{(int)c:x4}");
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Finds all non-overlapping matches (equivalent to JS String.prototype.matchAll).
+    /// </summary>
+    public List<RegExpMatch> MatchAll(string input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var results = new List<RegExpMatch>();
+        int pos = 0;
+        int len = input.Length;
+        bool unicodeMode = _core.Flags.IsUnicodeMode();
+        int regLen = (_core.CaptureCount + 1) * 2;
+        long deadlineTicks = ComputeDeadlineTicks();
+
+        while (pos <= len)
+        {
+            if (deadlineTicks != 0 && (results.Count & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                _core.ThrowTimeout(_matchTimeout);
+
+            int[] regs = new int[regLen];
+            if (!_core.Execute(input.AsSpan(), pos, Sticky, regs, deadlineTicks, _matchTimeout))
+                break;
+
+            results.Add(new RegExpMatch(
+                input,
+                regs,
+                _core.Analyzed.Parsed.NamedCaptures,
+                _core.Analyzed.Parsed.CaptureNamesByIndex,
+                HasIndices));
+
+            int s = regs[0];
+            int e = regs[1];
+            pos = e == s ? CompiledRegExpCore.AdvanceStringIndex(input.AsSpan(), e, unicodeMode) : e;
+        }
+        return results;
+    }
+
+    /// <summary>
+    /// ECMAScript String.prototype.search(regexp) — returns index of first match or -1.
+    /// </summary>
+    public int Search(ReadOnlySpan<char> input)
+    {
+        return TryMatch(input, out var m, 0) ? m.Index : -1;
+    }
+
+    /// <summary>
+    /// ECMAScript String.prototype.replace(regexp, replacement) supporting $$, $&amp;, $`, $', $n, $&lt;name&gt;.
+    /// </summary>
+    public string Replace(string input, string replacement)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(replacement);
+
+        bool global = Global;
+        bool hasDollar = replacement.Contains('$');
+        int pos = 0;
+        int lastCopy = 0;
+        int len = input.Length;
+        bool unicodeMode = _core.Flags.IsUnicodeMode();
+        int regLen = (_core.CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+
+        StringBuilder? sb = null;
+        long deadlineTicks = ComputeDeadlineTicks();
+        int matchCount = 0;
+        while (pos <= len)
+        {
+            if (deadlineTicks != 0 && (matchCount & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                _core.ThrowTimeout(_matchTimeout);
+            if (!_core.Execute(input.AsSpan(), pos, Sticky, regs, deadlineTicks, _matchTimeout))
+                break;
+            matchCount++;
+            sb ??= new StringBuilder(input.Length);
+            int s = regs[0];
+            int e = regs[1];
+            sb.Append(input, lastCopy, s - lastCopy);
+
+            if (!hasDollar)
+            {
+                sb.Append(replacement);
+            }
+            else
+            {
+                AppendExpandedReplacement(sb, input, replacement, regs);
+            }
+
+            lastCopy = e;
+            if (!global) break;
+            pos = e == s ? CompiledRegExpCore.AdvanceStringIndex(input.AsSpan(), e, unicodeMode) : e;
+        }
+
+        if (sb is null) return input;
+        sb.Append(input, lastCopy, len - lastCopy);
+        return sb.ToString();
+    }
+
+    private void AppendExpandedReplacement(StringBuilder sb, string input, string replacement, ReadOnlySpan<int> regs)
+    {
+        int rLen = replacement.Length;
+        int capCount = _core.CaptureCount;
+        for (int i = 0; i < rLen; i++)
+        {
+            char c = replacement[i];
+            if (c != '$' || i + 1 >= rLen)
+            {
+                sb.Append(c);
+                continue;
+            }
+            char next = replacement[i + 1];
+            switch (next)
+            {
+                case '$': sb.Append('$'); i++; break;
+                case '&': sb.Append(input, regs[0], regs[1] - regs[0]); i++; break;
+                case '`': sb.Append(input, 0, regs[0]); i++; break;
+                case '\'': sb.Append(input, regs[1], input.Length - regs[1]); i++; break;
+                case '<':
+                    {
+                        var named = _core.Analyzed.Parsed.NamedCaptures;
+                        if (named is not null)
+                        {
+                            int gt = replacement.IndexOf('>', i + 2);
+                            if (gt > i + 2)
+                            {
+                                string name = replacement.Substring(i + 2, gt - (i + 2));
+                                if (named.TryGetValue(name, out int[]? indices))
+                                {
+                                    for (int k = 0; k < indices.Length; k++)
+                                    {
+                                        int cs = regs[indices[k] * 2];
+                                        if (cs >= 0)
+                                        {
+                                            sb.Append(input, cs, regs[indices[k] * 2 + 1] - cs);
+                                            break;
+                                        }
+                                    }
+                                }
+                                i = gt;
+                                break;
+                            }
+                        }
+                        sb.Append('$');
+                        break;
+                    }
+                default:
+                    if (next is >= '0' and <= '9')
+                    {
+                        int n1 = next - '0';
+                        int n = n1;
+                        int consumed = 1;
+                        if (i + 2 < rLen && replacement[i + 2] is >= '0' and <= '9')
+                        {
+                            int n2 = n1 * 10 + (replacement[i + 2] - '0');
+                            if (n2 >= 1 && n2 <= capCount) { n = n2; consumed = 2; }
+                        }
+                        if (n >= 1 && n <= capCount)
+                        {
+                            int cs = regs[n * 2];
+                            if (cs >= 0) sb.Append(input, cs, regs[n * 2 + 1] - cs);
+                            i += consumed;
+                            break;
+                        }
+                    }
+                    sb.Append('$');
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// ECMAScript String.prototype.split(regexp, limit).
+    /// </summary>
+    public string[] Split(string input, int limit = int.MaxValue)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (limit <= 0) return [];
+
+        var list = new List<string>();
+        int len = input.Length;
+        int regLen = (_core.CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        bool unicodeMode = _core.Flags.IsUnicodeMode();
+
+        long deadlineTicks = ComputeDeadlineTicks();
+        if (len == 0)
+        {
+            if (_core.Execute(input.AsSpan(), 0, sticky: false, regs, deadlineTicks, _matchTimeout)) return [];
+            return [""];
+        }
+
+        int p = 0;
+        int q = 0;
+        int splitChecks = 0;
+        while (q < len)
+        {
+            if (deadlineTicks != 0 && (splitChecks++ & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                _core.ThrowTimeout(_matchTimeout);
+            if (!_core.Execute(input.AsSpan(), q, sticky: false, regs, deadlineTicks, _matchTimeout))
+                break;
+
+            int s = regs[0];
+            int e = regs[1];
+            if (e == p)
+            {
+                q = CompiledRegExpCore.AdvanceStringIndex(input.AsSpan(), q, unicodeMode);
+                continue;
+            }
+
+            list.Add(input.Substring(p, s - p));
+            if (list.Count == limit) return list.ToArray();
+
+            for (int c = 1; c <= _core.CaptureCount; c++)
+            {
+                int cs = regs[c * 2];
+                list.Add(cs >= 0 ? input.Substring(cs, regs[c * 2 + 1] - cs) : null!);
+                if (list.Count == limit) return list.ToArray();
+            }
+
+            p = e;
+            q = e;
+        }
+
+        list.Add(input.Substring(p));
+        return list.ToArray();
+    }
+
+    /// <summary>
+    /// Zero-allocation value-type enumerator for <see cref="EnumerateMatches"/>.
+    /// </summary>
+    public ref struct ValueMatchEnumerator
+    {
+        private readonly CompiledRegExpCore _core;
+        private readonly ReadOnlySpan<char> _input;
+        private int _pos;
+        private RegExpMatchSpan _current;
+        private readonly bool _unicodeMode;
+        private readonly long _deadlineTicks;
+        private readonly TimeSpan _matchTimeout;
+        private int _yieldCount;
+
+        internal ValueMatchEnumerator(CompiledRegExpCore core, ReadOnlySpan<char> input, int startIndex, long deadlineTicks, TimeSpan matchTimeout)
+        {
+            _core = core;
+            _input = input;
+            _pos = startIndex;
+            _current = default;
+            _unicodeMode = core.Flags.IsUnicodeMode();
+            _deadlineTicks = deadlineTicks;
+            _matchTimeout = matchTimeout;
+            _yieldCount = 0;
+        }
+
+        public readonly RegExpMatchSpan Current => _current;
+        public readonly ValueMatchEnumerator GetEnumerator() => this;
+
+        public bool MoveNext()
+        {
+            if (_pos > _input.Length) return false;
+            if (_deadlineTicks != 0 && (_yieldCount++ & 63) == 0 && Stopwatch.GetTimestamp() >= _deadlineTicks)
+                _core.ThrowTimeout(_matchTimeout);
+
+            if (_core.Specialized is not null)
+            {
+                if (_core.Specialized.TryFindMatch(_input, _pos, sticky: false, out int s, out int e))
+                {
+                    _current = new RegExpMatchSpan(s, e - s);
+                    _pos = e == s ? CompiledRegExpCore.AdvanceStringIndex(_input, e, _unicodeMode) : e;
+                    return true;
+                }
+                _pos = _input.Length + 1;
+                return false;
+            }
+
+            int regLen = (_core.CaptureCount + 1) * 2;
+            Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+            if (_core.Execute(_input, _pos, sticky: false, regs, _deadlineTicks, _matchTimeout))
+            {
+                int s = regs[0];
+                int e = regs[1];
+                _current = new RegExpMatchSpan(s, e - s);
+                _pos = e == s ? CompiledRegExpCore.AdvanceStringIndex(_input, e, _unicodeMode) : e;
+                return true;
+            }
+            _pos = _input.Length + 1;
+            return false;
+        }
+    }
+}
