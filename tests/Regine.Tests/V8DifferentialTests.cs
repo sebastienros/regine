@@ -9,6 +9,7 @@ namespace Regine.Tests;
 /// Differential conformance test suite that compares Regine (all execution tiers:
 /// AutoTierUp, Interpreted, Tier-1 Compiled IL, and Linear) directly against real V8 14.6 (Node.js)!
 /// </summary>
+[Collection("RegExpCache")]
 public class V8DifferentialTests
 {
     private static readonly Lazy<string?> s_nodePath = new(ResolveNodePath);

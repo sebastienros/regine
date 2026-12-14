@@ -121,13 +121,14 @@ public static class Program
                 // Warm up JIT for our engine classes once on a dummy pattern so we measure runtime cold regex compilation, not JITting our C# classes!
                 _ = new RegExp("warmup_dummy_123").Exec("warmup_dummy_123");
 
+                var uncachedOpts = new RegExpOptions { UseCache = false };
                 var samplesExec = new List<double>(25);
                 var samplesSpan = new List<double>(25);
                 int runCount = w.IsRedos ? 3 : 25;
                 for (int s = 0; s < runCount; s++)
                 {
                     long t0 = Stopwatch.GetTimestamp();
-                    var re = new RegExp(w.Pattern, w.Flags);
+                    var re = new RegExp(w.Pattern, w.Flags, uncachedOpts);
                     var m = re.Exec(input);
                     long t1 = Stopwatch.GetTimestamp();
                     samplesExec.Add(ToNs(t1 - t0));
@@ -135,7 +136,7 @@ public static class Program
                     tierInfo = $"{(re.IsTier1Compiled ? "T1" : "T0")}/{re.PrefilterKind}";
 
                     long t2 = Stopwatch.GetTimestamp();
-                    var re2 = new RegExp(w.Pattern, w.Flags);
+                    var re2 = new RegExp(w.Pattern, w.Flags, uncachedOpts);
                     bool ok = re2.TryMatch(input.AsSpan(), out var ms);
                     long t3 = Stopwatch.GetTimestamp();
                     samplesSpan.Add(ToNs(t3 - t2));
@@ -164,14 +165,14 @@ public static class Program
             {
                 RegExpCache.Clear();
                 // Pre-warm cache just like V8's cache
-                var seed = RegExp.Compile(w.Pattern, w.Flags);
+                var seed = new RegExp(w.Pattern, w.Flags);
                 for (int k = 0; k < 5; k++) seed.IsMatch(ring[0]);
                 tierInfo = $"{(seed.IsTier1Compiled ? "T1" : "T0")}/{seed.PrefilterKind}";
 
                 int idx = 0;
                 regineNs = MeasureNs(() =>
                 {
-                    var re = RegExp.Compile(w.Pattern, w.Flags);
+                    var re = new RegExp(w.Pattern, w.Flags);
                     var m = re.Exec(ring[idx++ & 7]);
                     myCheck = m is null ? -1 : m.Index;
                 });
@@ -179,7 +180,7 @@ public static class Program
                 idx = 0;
                 regineSpanNs = MeasureNs(() =>
                 {
-                    var re = RegExp.Compile(w.Pattern, w.Flags);
+                    var re = new RegExp(w.Pattern, w.Flags);
                     bool ok = re.TryMatch(ring[idx++ & 7].AsSpan(), out var ms);
                     myCheck = ok ? ms.Index : -1;
                 });

@@ -70,8 +70,11 @@ public static class RegExpCache
         }
     }
 
+    private const int IlAssociativity = 4;
+
     private static volatile BytecodeCacheEntry?[] s_bytecodeTable = new BytecodeCacheEntry?[DefaultMaxSize];
     private static volatile IlCacheEntry?[] s_ilTable = new IlCacheEntry?[DefaultIlMaxSize];
+    private static int s_ilEvictClock;
 
     /// <summary>
     /// Number of direct-mapped slots in the Bytecode / Core cache (default 1024). Setting to 0 disables caching.
@@ -200,21 +203,25 @@ public static class RegExpCache
         if (len == 0) return null;
 
         ulong hash = HashIlKey(pattern, flags, maxIlExpandedNodes);
-        int slot = GetSlot(hash, len);
+        GetIlSetRange(hash, len, out int setBase, out int ways);
 
-        var entry = Volatile.Read(ref table[slot]);
-        if (entry is not null
-            && entry.Hash == hash
-            && entry.Flags == flags
-            && entry.MaxIlExpandedNodes == maxIlExpandedNodes
-            && string.Equals(entry.Pattern, pattern, StringComparison.Ordinal))
+        for (int w = 0; w < ways; w++)
         {
-            if (!ReferenceEquals(entry.Owner, requester))
+            int slot = setBase + w;
+            var entry = Volatile.Read(ref table[slot]);
+            if (entry is not null
+                && entry.Hash == hash
+                && entry.Flags == flags
+                && entry.MaxIlExpandedNodes == maxIlExpandedNodes
+                && string.Equals(entry.Pattern, pattern, StringComparison.Ordinal))
             {
-                // Update slot owner to the active CompiledRegExpCore reusing the same immutable DynamicMethod artifact
-                Volatile.Write(ref table[slot], new IlCacheEntry(hash, pattern, flags, maxIlExpandedNodes, entry.Artifact, requester));
+                if (!ReferenceEquals(entry.Owner, requester))
+                {
+                    // Update slot owner to the active CompiledRegExpCore reusing the same immutable DynamicMethod artifact
+                    Volatile.Write(ref table[slot], new IlCacheEntry(hash, pattern, flags, maxIlExpandedNodes, entry.Artifact, requester));
+                }
+                return entry.Artifact;
             }
-            return entry.Artifact;
         }
         return null;
     }
@@ -231,10 +238,38 @@ public static class RegExpCache
         if (len == 0) return;
 
         ulong hash = HashIlKey(pattern, flags, maxIlExpandedNodes);
-        int slot = GetSlot(hash, len);
-
+        GetIlSetRange(hash, len, out int setBase, out int ways);
         var newEntry = new IlCacheEntry(hash, pattern, flags, maxIlExpandedNodes, artifact, owner);
-        var prev = Interlocked.Exchange(ref table[slot], newEntry);
+
+        // 1. Reuse existing slot for the same key or claim an empty way in the 4-way set (avoids unnecessary evictions)
+        for (int w = 0; w < ways; w++)
+        {
+            int slot = setBase + w;
+            var existing = Volatile.Read(ref table[slot]);
+            if (existing is null)
+            {
+                if (Interlocked.CompareExchange(ref table[slot], newEntry, null) is null)
+                    return;
+            }
+            else if (existing.Hash == hash
+                && existing.Flags == flags
+                && existing.MaxIlExpandedNodes == maxIlExpandedNodes
+                && string.Equals(existing.Pattern, pattern, StringComparison.Ordinal))
+            {
+                var prevSame = Interlocked.Exchange(ref table[slot], newEntry);
+                if (prevSame is not null
+                    && !ReferenceEquals(prevSame.Artifact, artifact)
+                    && !ReferenceEquals(prevSame.Owner, owner))
+                {
+                    prevSame.Owner?.EvictIl(prevSame.Artifact);
+                }
+                return;
+            }
+        }
+
+        // 2. All ways in this set are occupied: rotate victim slot and evict displaced owner's IL delegate
+        int victimSlot = setBase + (int)((uint)Interlocked.Increment(ref s_ilEvictClock) % (uint)ways);
+        var prev = Interlocked.Exchange(ref table[victimSlot], newEntry);
         if (prev is not null
             && !ReferenceEquals(prev.Artifact, artifact)
             && !ReferenceEquals(prev.Owner, owner))
@@ -242,6 +277,20 @@ public static class RegExpCache
             // Evict displaced core's IL delegate so at most IlMaxSize cached DynamicMethods stay rooted!
             prev.Owner?.EvictIl(prev.Artifact);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void GetIlSetRange(ulong hash, int tableLength, out int setBase, out int ways)
+    {
+        if (tableLength <= IlAssociativity)
+        {
+            setBase = 0;
+            ways = tableLength;
+            return;
+        }
+        int setCount = tableLength / IlAssociativity;
+        setBase = GetSlot(hash, setCount) * IlAssociativity;
+        ways = IlAssociativity;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

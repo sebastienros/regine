@@ -8,7 +8,7 @@
 - **ES2025**: Pattern modifiers `(?ims-ims:...)`, duplicate named capturing groups across alternatives (including `\k<name>`), `RegExp.Escape(...)`
 - **ES2024 `v` (`unicodeSets`)**: Nested character classes, `--` subtraction, `&&` intersection, `\q{...}` string disjunctions (longest-first matching), Unicode properties of strings (`\p{Basic_Emoji}`, `\p{RGI_Emoji_Flag_Sequence}`, `\p{Emoji_Keycap_Sequence}`, `\p{RGI_Emoji}`, etc.), exact fold-before-negate `/vi` semantics
 - **Lookarounds**: Positive & negative lookahead and variable-length reverse-direction lookbehind (`(?<=...)`, `(?<!...)`), including captures, backreferences, and nested lookarounds
-- **Unicode**: Embedded 125 KB V8 14.6-verified Unicode table (General Categories, Binary Properties, 175 Scripts & Script_Extensions, Properties of Strings, legacy `Canonicalize` and Unicode Simple Case Folding equivalence classes including `/ui` `ſ`/`K` rules, lazy-loaded with zero startup cost for ASCII patterns)
+- **Unicode**: Embedded 157 KB Unicode 17.0 / V8 14.6-verified Unicode table (General Categories, Binary Properties, 175 Scripts & Script_Extensions, complete official Properties of Strings including all 1,614 RGI ZWJ sequences, legacy `Canonicalize` and Unicode Simple Case Folding equivalence classes including `/ui` `ſ`/`K` rules, lazy-loaded with zero startup cost for ASCII patterns)
 - **Annex B**: Legacy octal escapes, `\8`/`\9`, quantifiable lookaheads, lone `{`/`}`/`]`, `[\d-a]`, `\c` / `[\c0]`, `\k` without named captures, lone surrogates
 
 ## Multi-Tier Architecture & Hardening
@@ -35,19 +35,22 @@
 ```csharp
 using Regine;
 
-// Default: auto tier-up (SIMD -> Bytecode -> Tier-1 IL on JIT, or Lazy DFA/Bytecode on NativeAOT)
+// Default: automatically reuses the bounded lock-free XxHash64 Bytecode + IL caches,
+// with auto tier-up (SIMD -> Bytecode -> Tier-1 IL on JIT, or Lazy DFA/Bytecode on NativeAOT)
 var dateRe = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "g");
 int count = dateRe.Count("2026-12-13 and 2027-01-01".AsSpan()); // zero-allocation Span API!
 
-// Cached reuse (lock-free XxHash64 direct-mapped Bytecode + IL caches)
-var cached = RegExp.Compile(@"\b\w+\b", "gu");
+// Static one-shot helpers (zero-allocation Span IsMatch, backed by RegExpCache)
+bool hasDate = RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})");
+string formatted = RegExp.Replace("2026-12-13", @"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1");
 
 // Hardened preset for untrusted user patterns (no IL emit, 1s timeout, max 10k pattern length, ReDoS fallback)
 var safe = new RegExp(userPattern, "u", RegExpOptions.Untrusted);
 
-// Explicit timeout & zero-IL options
+// Explicit timeout, zero-IL, or isolated uncached instance (`UseCache = false`)
 var custom = new RegExp(pattern, "g", new RegExpOptions
 {
+    UseCache = false,
     DisableIlCompilation = true,
     MatchTimeout = TimeSpan.FromMilliseconds(100),
     MaxPatternLength = 4096,

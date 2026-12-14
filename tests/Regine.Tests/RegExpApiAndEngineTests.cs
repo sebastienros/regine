@@ -3,6 +3,7 @@ using Xunit;
 
 namespace Regine.Tests;
 
+[Collection("RegExpCache")]
 public class RegExpApiAndEngineTests
 {
     [Fact]
@@ -40,6 +41,7 @@ public class RegExpApiAndEngineTests
     [Fact]
     public void AutoTierUpCompilesToTier1AfterThreshold()
     {
+        RegExpCache.Clear();
         var re = new RegExp("(\\d{4})-(\\d{2})-(\\d{2})");
         Assert.False(re.IsTier1Compiled);
 
@@ -103,18 +105,39 @@ public class RegExpApiAndEngineTests
     }
 
     [Fact]
-    public void CompilationCacheReusesStructures()
+    public void CompilationCacheReusesStructuresByDefaultAndSupportsStaticOneShots()
     {
         RegExpCache.Clear();
-        var r1 = RegExp.Compile("(\\d{4})-(\\d{2})-(\\d{2})");
+        var r1 = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})");
         // Warm up r1 to Tier-1
-        for (int i = 0; i < 4; i++) r1.IsMatch("2026-12-13");
+        for (int i = 0; i < 4; i++) r1.IsMatch("cache_reuse_2026-12-13");
         Assert.True(r1.IsTier1Compiled);
 
-        // Compiling same pattern via cache immediately inherits Tier-1 compiled delegate!
-        var r2 = RegExp.Compile("(\\d{4})-(\\d{2})-(\\d{2})");
+        // Constructing same pattern via `new RegExp` automatically reuses cached Tier-1 compiled delegate!
+        var r2 = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})");
         Assert.True(r2.IsTier1Compiled);
-        Assert.True(r2.IsMatch("2026-12-13"));
+        Assert.True(r2.IsMatch("cache_reuse_2026-12-13"));
+
+        // Opting out with UseCache = false creates an isolated private instance unaffected by cache eviction
+        var isolated = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})", "", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        Assert.True(isolated.IsTier1Compiled);
+        RegExpCache.ClearIlCache();
+        Assert.False(r2.IsTier1Compiled);
+        Assert.True(isolated.IsTier1Compiled);
+
+        // Static one-shot helpers reuse the cache cleanly
+        Assert.True(RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})"));
+        Assert.Equal("2026", RegExp.Exec("Date: 2026-12-13", @"(\d{4})-(\d{2})-(\d{2})")?[1].Value);
+        Assert.Equal("13/12/2026", RegExp.Replace("2026-12-13", @"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1"));
+        Assert.Equal(["a", "b", "c"], RegExp.Split("a , b,  c", @"\s*,\s*"));
+
+        // Static one-shot IsMatch allocates 0 bytes on warm cache hit!
+        for (int i = 0; i < 6; i++)
+            _ = RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})");
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++)
+            Assert.True(RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})"));
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 
     [Fact]
@@ -189,16 +212,22 @@ public class RegExpApiAndEngineTests
     [Fact]
     public void RegExpOptionsDefaultStructSafety()
     {
+        var defaultOpts = new RegExpOptions();
+        Assert.True(defaultOpts.UseCache);
+
         var opts = new RegExpOptions { UseCache = false };
         Assert.Equal(RegExpExecutionMode.AutoTierUp, opts.ExecutionMode);
         Assert.Equal(2, opts.TierUpThreshold);
         Assert.True(opts.BacktrackBudget > 0);
+        Assert.False(opts.UseCache);
 
-        // Even default(RegExpOptions) must normalize safely to AutoTierUp with TierUpThreshold=2
-        var re = new RegExp(@"\d+-\d+", "", default(RegExpOptions));
+        // Even default(RegExpOptions) must normalize safely to AutoTierUp with TierUpThreshold=2 and UseCache=true
+        RegExpCache.Clear();
+        var re = new RegExp(@"defstruct_(\d+)-(\d+)", "", default(RegExpOptions));
         Assert.False(re.IsTier1Compiled);
-        Assert.True(re.IsMatch("12-34"));
+        Assert.True(re.IsMatch("defstruct_12-34"));
         Assert.False(re.IsTier1Compiled); // Call 1 stays on Tier-0!
+        Assert.Equal(1, RegExpCache.Count);
     }
 
     [Fact]
@@ -435,13 +464,14 @@ public class RegExpApiAndEngineTests
 
         // 6. Different MatchTimeouts share the exact same cached CompiledRegExpCore
         RegExpCache.Clear();
-        var c1 = RegExp.Compile(@"timeout_share_(\d+)", "", TimeSpan.FromMilliseconds(50));
-        var c2 = RegExp.Compile(@"timeout_share_(\d+)", "", TimeSpan.FromMilliseconds(500));
+        var c1 = new RegExp(@"timeout_share_(\d+)", "", TimeSpan.FromMilliseconds(50));
+        var c2 = new RegExp(@"timeout_share_(\d+)", "", TimeSpan.FromMilliseconds(500));
         Assert.Equal(1, RegExpCache.Count);
         Assert.Equal(TimeSpan.FromMilliseconds(50), c1.MatchTimeout);
         Assert.Equal(TimeSpan.FromMilliseconds(500), c2.MatchTimeout);
         Assert.True(c1.IsMatch("timeout_share_42"));
         Assert.True(c2.IsMatch("timeout_share_99"));
+        Assert.Throws<RegExpMatchTimeoutException>(() => RegExp.IsMatch(evilInput.AsSpan(), @"^(a+)+\1b$", "", TimeSpan.FromMilliseconds(15)));
     }
 
     [Fact]
@@ -460,7 +490,7 @@ public class RegExpApiAndEngineTests
             for (int i = 0; i < 20; i++)
             {
                 string pat = $@"tok{i}_(\d{{2}})-(\d{{2}})";
-                var re = RegExp.Compile(pat, "", RegExpOptions.Compiled);
+                var re = new RegExp(pat, "", RegExpOptions.Compiled);
                 Assert.True(re.IsMatch($"xx tok{i}_12-34 yy"));
                 compiledList.Add(re);
             }
@@ -471,24 +501,33 @@ public class RegExpApiAndEngineTests
             Assert.True(liveIlCount <= 4, $"Expected at most 4 live Tier-1 compiled cores, got {liveIlCount}");
             Assert.True(liveIlCount >= 1);
 
-            // Displaced cores seamlessly fall back to Bytecode VM and still match accurately!
+            // Displaced cores seamlessly fall back to Bytecode VM with zero JIT-thrashing allocations!
+            var inputs = new string[20];
             for (int i = 0; i < 20; i++)
             {
-                var m = compiledList[i].Exec($"xx tok{i}_56-78 yy");
+                inputs[i] = $"xx tok{i}_56-78 yy";
+                var m = compiledList[i].Exec(inputs[i]);
                 Assert.NotNull(m);
                 Assert.Equal("56", m![1].Value);
                 Assert.Equal("78", m[2].Value);
             }
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 50; iter++)
+            {
+                for (int i = 0; i < 20; i++)
+                    Assert.True(compiledList[i].IsMatch(inputs[i].AsSpan()));
+            }
+            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
 
             // IL cache survives Bytecode cache clear and reuses existing compiled IL artifact!
             RegExpCache.Clear();
-            var reA = RegExp.Compile(@"reuse_il_(\d+)", "", RegExpOptions.Compiled);
+            var reA = new RegExp(@"reuse_il_(\d+)", "", RegExpOptions.Compiled);
             Assert.True(reA.IsTier1Compiled);
             Assert.Equal(1, RegExpCache.IlCount);
             RegExpCache.ClearBytecodeCache();
             Assert.Equal(0, RegExpCache.Count);
             Assert.Equal(1, RegExpCache.IlCount);
-            var reA2 = RegExp.Compile(@"reuse_il_(\d+)", "", RegExpOptions.Compiled);
+            var reA2 = new RegExp(@"reuse_il_(\d+)", "", RegExpOptions.Compiled);
             Assert.True(reA2.IsTier1Compiled);
             Assert.Equal("reuse_il_42", reA2.Exec("reuse_il_42")?.Value);
 
@@ -508,7 +547,7 @@ public class RegExpApiAndEngineTests
                 for (int iter = 0; iter < 80; iter++)
                 {
                     int k = (t * 31 + iter) % 30;
-                    var re = RegExp.Compile($@"p{k}_(\d+)", "", RegExpOptions.Default);
+                    var re = new RegExp($@"p{k}_(\d+)", "", RegExpOptions.Default);
                     for (int r = 0; r < 4; r++)
                     {
                         Assert.True(re.IsMatch($"p{k}_1234"));

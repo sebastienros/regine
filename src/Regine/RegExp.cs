@@ -116,8 +116,14 @@ internal sealed class CompiledRegExpCore
     {
         if (ReferenceEquals(Interlocked.CompareExchange(ref _jitArtifact, null, expected), expected))
         {
-            Interlocked.Exchange(ref _ticks, 0);
-            Interlocked.Exchange(ref _tierUpState, 0);
+            // Demote cleanly to Tier-0 Bytecode VM (+ Lazy DFA IsMatch when eligible) rather than
+            // resetting _tierUpState = 0, preventing infinite JIT-compile/evict ping-pong under slot contention.
+            Interlocked.Exchange(ref _tierUpState, 2);
+            if (Bytecode is not { IsDeterministic: true }
+                && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
+            {
+                _useLinearForIsMatch = true;
+            }
         }
     }
 
@@ -446,16 +452,6 @@ public sealed class RegExp
     public bool IsTier1Compiled => _core.IsTier1Compiled;
     public PrefilterKind PrefilterKind => _core.Analyzed.Prefilter.Kind;
 
-    private RegExp(CompiledRegExpCore core, TimeSpan matchTimeout)
-    {
-        _core = core;
-        _specialized = core.Specialized;
-        _global = (core.Flags & RegExpFlags.Global) != 0;
-        _sticky = (core.Flags & RegExpFlags.Sticky) != 0;
-        _matchTimeout = matchTimeout;
-        _matchTimeoutStopwatchTicks = ToStopwatchTicks(matchTimeout);
-    }
-
     public RegExp(string pattern, string flags = "")
         : this(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), RegExpOptions.Default)
     {
@@ -522,30 +518,64 @@ public sealed class RegExp
         return d == 0 ? 1 : d;
     }
 
-    /// <summary>
-    /// Creates a <see cref="RegExp"/> reusing compiled structures from <see cref="RegExpCache"/>
-    /// (analogous to V8's CompilationCacheRegExp for repeated pattern usage).
-    /// </summary>
-    public static RegExp Compile(string pattern, string flags = "") =>
-        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), RegExpOptions.Default);
+    // ---- Static One-Shot APIs (automatically backed by RegExpCache) ----
 
-    public static RegExp Compile(string pattern, RegExpFlags flags) =>
-        Compile(pattern, flags, RegExpOptions.Default);
-
-    public static RegExp Compile(string pattern, string flags, TimeSpan matchTimeout) =>
-        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), new RegExpOptions { MatchTimeout = matchTimeout });
-
-    public static RegExp Compile(string pattern, string flags, RegExpOptions options) =>
-        Compile(pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), options);
-
-    public static RegExp Compile(string pattern, RegExpFlags flags, RegExpOptions options)
+    private static CompiledRegExpCore GetOrCreateCore(string pattern, RegExpFlags flags, ref RegExpOptions options)
     {
         ArgumentNullException.ThrowIfNull(pattern);
         options = options.NormalizeAndValidate();
         ValidatePatternAndFlags(pattern, flags, options);
-        var core = RegExpCache.GetOrCompile(pattern, flags, options);
-        return new RegExp(core, options.MatchTimeout);
+        return options.UseCache
+            ? RegExpCache.GetOrCompile(pattern, flags, options)
+            : CompiledRegExpCore.Create(pattern, flags, options, isCached: false);
     }
+
+    /// <summary>
+    /// Zero-allocation one-shot boolean match test backed by <see cref="RegExpCache"/>.
+    /// </summary>
+    public static bool IsMatch(ReadOnlySpan<char> input, string pattern, string flags = "") =>
+        IsMatch(input, pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), RegExpOptions.Default);
+
+    public static bool IsMatch(ReadOnlySpan<char> input, string pattern, RegExpFlags flags) =>
+        IsMatch(input, pattern, flags, RegExpOptions.Default);
+
+    public static bool IsMatch(ReadOnlySpan<char> input, string pattern, string flags, TimeSpan matchTimeout) =>
+        IsMatch(input, pattern, RegExpFlagsExtensions.Parse(flags.AsSpan()), new RegExpOptions { MatchTimeout = matchTimeout });
+
+    public static bool IsMatch(ReadOnlySpan<char> input, string pattern, RegExpFlags flags, RegExpOptions options)
+    {
+        var core = GetOrCreateCore(pattern, flags, ref options);
+        long timeoutTicks = ToStopwatchTicks(options.MatchTimeout);
+        long deadlineTicks = timeoutTicks == 0 ? 0 : Math.Max(1L, Stopwatch.GetTimestamp() + timeoutTicks);
+        return core.IsMatchFast(input, 0, (flags & RegExpFlags.Sticky) != 0, deadlineTicks, options.MatchTimeout);
+    }
+
+    /// <summary>
+    /// One-shot ECMAScript <c>exec</c> backed by <see cref="RegExpCache"/>.
+    /// </summary>
+    public static RegExpMatch? Exec(string input, string pattern, string flags = "") =>
+        new RegExp(pattern, flags).Exec(input);
+
+    public static RegExpMatch? Exec(string input, string pattern, RegExpFlags flags, RegExpOptions options) =>
+        new RegExp(pattern, flags, options).Exec(input);
+
+    /// <summary>
+    /// One-shot ECMAScript <c>replace</c> backed by <see cref="RegExpCache"/>.
+    /// </summary>
+    public static string Replace(string input, string pattern, string replacement, string flags = "") =>
+        new RegExp(pattern, flags).Replace(input, replacement);
+
+    public static string Replace(string input, string pattern, string replacement, RegExpFlags flags, RegExpOptions options) =>
+        new RegExp(pattern, flags, options).Replace(input, replacement);
+
+    /// <summary>
+    /// One-shot ECMAScript <c>split</c> backed by <see cref="RegExpCache"/>.
+    /// </summary>
+    public static string[] Split(string input, string pattern, string flags = "", int limit = int.MaxValue) =>
+        new RegExp(pattern, flags).Split(input, limit);
+
+    public static string[] Split(string input, string pattern, RegExpFlags flags, RegExpOptions options, int limit = int.MaxValue) =>
+        new RegExp(pattern, flags, options).Split(input, limit);
 
     // ---- Zero-Allocation Stateless Span APIs (Modern .NET!) ----
 

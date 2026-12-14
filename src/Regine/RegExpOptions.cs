@@ -18,7 +18,7 @@ public readonly struct RegExpOptions
 
     /// <summary>
     /// Initializes options with standard defaults (AutoTierUp, TierUpThreshold = 2, BacktrackBudget = 4096,
-    /// MaxIlExpandedNodes = 256, MatchTimeout = InfiniteMatchTimeout, DisableIlCompilation = false).
+    /// UseCache = true, MaxIlExpandedNodes = 256, MatchTimeout = InfiniteMatchTimeout, DisableIlCompilation = false).
     /// </summary>
     public RegExpOptions()
     {
@@ -26,7 +26,7 @@ public readonly struct RegExpOptions
         ExecutionMode = RegExpExecutionMode.AutoTierUp;
         TierUpThreshold = DefaultTierUpThreshold;
         BacktrackBudget = DefaultBacktrackBudget;
-        UseCache = false;
+        UseCache = true;
         DisableIlCompilation = false;
         MatchTimeout = InfiniteMatchTimeout;
         MaxIlExpandedNodes = DefaultMaxIlExpandedNodes;
@@ -65,7 +65,7 @@ public readonly struct RegExpOptions
         ExecutionMode = RegExpExecutionMode.Compiled,
         TierUpThreshold = 0,
         BacktrackBudget = DefaultBacktrackBudget,
-        UseCache = false,
+        UseCache = true,
         DisableIlCompilation = false,
     };
 
@@ -77,7 +77,7 @@ public readonly struct RegExpOptions
         ExecutionMode = RegExpExecutionMode.Interpreted,
         TierUpThreshold = int.MaxValue,
         BacktrackBudget = DefaultBacktrackBudget,
-        UseCache = false,
+        UseCache = true,
         DisableIlCompilation = true,
     };
 
@@ -91,7 +91,7 @@ public readonly struct RegExpOptions
         ExecutionMode = RegExpExecutionMode.AutoTierUp,
         TierUpThreshold = DefaultTierUpThreshold,
         BacktrackBudget = DefaultBacktrackBudget,
-        UseCache = false,
+        UseCache = true,
         DisableIlCompilation = true,
     };
 
@@ -103,7 +103,7 @@ public readonly struct RegExpOptions
         ExecutionMode = RegExpExecutionMode.Linear,
         TierUpThreshold = int.MaxValue,
         BacktrackBudget = 0,
-        UseCache = false,
+        UseCache = true,
         DisableIlCompilation = true,
     };
 
@@ -132,7 +132,10 @@ public readonly struct RegExpOptions
     /// <summary>Backtrack step budget before automatic O(n) Linear Engine fallback (0 = unlimited).</summary>
     public int BacktrackBudget { get; init; }
 
-    /// <summary>Whether construction reuses compiled entries from <see cref="RegExpCache"/>.</summary>
+    /// <summary>
+    /// Whether construction reuses compiled entries from the bounded lock-free <see cref="RegExpCache"/> (default <c>true</c>).
+    /// Set to <c>false</c> to create an isolated private instance unaffected by cache eviction.
+    /// </summary>
     public bool UseCache { get; init; }
 
     /// <summary>
