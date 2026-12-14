@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,11 +18,12 @@ internal static class V8ComparisonRunner
         if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath))
             return envPath;
 
-        string exeName = OperatingSystem.IsWindows() ? "node.exe" : "node";
+        bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        string exeName = isWindows ? "node.exe" : "node";
         string? pathVar = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrEmpty(pathVar))
         {
-            foreach (string dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string dir in pathVar.Split([Path.PathSeparator], StringSplitOptions.RemoveEmptyEntries))
             {
                 string candidate = Path.Combine(dir.Trim(), exeName);
                 if (File.Exists(candidate))
@@ -29,7 +31,7 @@ internal static class V8ComparisonRunner
             }
         }
 
-        if (OperatingSystem.IsWindows())
+        if (isWindows)
         {
             string localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
             if (Directory.Exists(localPrograms))
@@ -277,7 +279,11 @@ internal static class V8ComparisonRunner
                     idx = 0;
                     dotnetCompiledNs = MeasureNs(() =>
                     {
+#if NETFRAMEWORK
+                        _ = dn!.Matches(ring[idx++ & 7]).Count;
+#else
                         _ = dn!.Count(ring[idx++ & 7].AsSpan());
+#endif
                     });
                 }
             }
@@ -312,7 +318,7 @@ internal static class V8ComparisonRunner
     private static string[] MakeRing(string s)
     {
         var arr = new string[8];
-        for (int i = 0; i < 8; i++) arr[i] = new string(s.AsSpan());
+        for (int i = 0; i < 8; i++) arr[i] = new string(s.ToCharArray());
         return arr;
     }
 
@@ -330,7 +336,7 @@ internal static class V8ComparisonRunner
             double dtNs = ToNs(Stopwatch.GetTimestamp() - t0);
             if (dtNs >= 15_000_000)
             {
-                iters = (int)Math.Clamp(Math.Round(iters * minTimeMs * 1_000_000.0 / Math.Max(dtNs, 1)), 1, 5_000_000);
+                iters = (int)Math.Max(1.0, Math.Min(5_000_000.0, Math.Round(iters * minTimeMs * 1_000_000.0 / Math.Max(dtNs, 1))));
                 break;
             }
             if (iters >= 1_000_000) break;
@@ -360,9 +366,9 @@ internal static class V8ComparisonRunner
     private static RegexOptions ToDotNetOptions(string flags)
     {
         RegexOptions o = RegexOptions.CultureInvariant;
-        if (flags.Contains('i')) o |= RegexOptions.IgnoreCase;
-        if (flags.Contains('m')) o |= RegexOptions.Multiline;
-        if (flags.Contains('s')) o |= RegexOptions.Singleline;
+        if (flags.IndexOf('i') >= 0) o |= RegexOptions.IgnoreCase;
+        if (flags.IndexOf('m') >= 0) o |= RegexOptions.Multiline;
+        if (flags.IndexOf('s') >= 0) o |= RegexOptions.Singleline;
         return o;
     }
 
@@ -371,7 +377,7 @@ internal static class V8ComparisonRunner
     private static bool TryBuildDotNetRegex(Workload w, RegexOptions extra, out Regex? regex)
     {
         regex = null;
-        if (w.Flags.Contains('v')) return false;
+        if (w.Flags.IndexOf('v') >= 0) return false;
         try
         {
             regex = new Regex(ToDotNetPattern(w), ToDotNetOptions(w.Flags) | extra);
@@ -398,10 +404,16 @@ internal static class V8ComparisonRunner
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
+#if !NETFRAMEWORK
             StandardInputEncoding = utf8NoBom,
+#endif
             StandardOutputEncoding = utf8NoBom,
             StandardErrorEncoding = utf8NoBom,
         };
+#if NETFRAMEWORK
+        string extraArgs = mode == "cold-uncached" ? "--expose-gc --no-compilation-cache " : "";
+        psi.Arguments = $"{extraArgs}--no-regexp-results-cache \"{scriptPath}\"";
+#else
         if (mode == "cold-uncached")
         {
             psi.ArgumentList.Add("--expose-gc");
@@ -409,14 +421,23 @@ internal static class V8ComparisonRunner
         }
         psi.ArgumentList.Add("--no-regexp-results-cache");
         psi.ArgumentList.Add(scriptPath);
+#endif
 
         using var proc = Process.Start(psi)!;
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
 
         var payload = new { corpus = corpusAscii, corpusUnicode, workloads, mode };
-        proc.StandardInput.Write(JsonSerializer.Serialize(payload));
+        string payloadJson = JsonSerializer.Serialize(payload);
+#if NETFRAMEWORK
+        byte[] payloadBytes = utf8NoBom.GetBytes(payloadJson);
+        proc.StandardInput.BaseStream.Write(payloadBytes, 0, payloadBytes.Length);
+        proc.StandardInput.BaseStream.Flush();
         proc.StandardInput.Close();
+#else
+        proc.StandardInput.Write(payloadJson);
+        proc.StandardInput.Close();
+#endif
 
         string stdout = stdoutTask.GetAwaiter().GetResult();
         string stderr = stderrTask.GetAwaiter().GetResult();

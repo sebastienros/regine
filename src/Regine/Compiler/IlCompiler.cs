@@ -12,15 +12,16 @@ using Regine.Unicode;
 
 namespace Regine.Compiler;
 
-public delegate MatchStatus CompiledMatchDelegate(
-    ReadOnlySpan<char> text,
+public unsafe delegate MatchStatus CompiledMatchDelegate(
+    char* pText,
     int startIndex,
     bool sticky,
-    Span<int> captureRegisters,
+    int* pCaps,
     CompiledResources resources,
     int backtrackBudget,
-    Span<int> btInitial,
-    long deadlineTicks);
+    ref int[]? btArr,
+    long deadlineTicks,
+    int textLen);
 
 /// <summary>
 /// Immutable bundle pairing a compiled Tier-1 <see cref="CompiledMatchDelegate"/> with its <see cref="CompiledResources"/>
@@ -79,81 +80,61 @@ public sealed class CompiledResources
     }
 }
 
-public static class IlRuntimeHelpers
+public static unsafe class IlRuntimeHelpers
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ref char GetSpanRef(ReadOnlySpan<char> span) => ref MemoryMarshal.GetReference(span);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetSpanLength(ReadOnlySpan<char> span) => span.Length;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ref int GetIntSpanRef(Span<int> span) => ref MemoryMarshal.GetReference(span);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetIntSpanLength(Span<int> span) => span.Length;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int ReadIntAt(ref int baseRef, int idx) => Unsafe.Add(ref baseRef, idx);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void WriteIntAt(ref int baseRef, int idx, int val) => Unsafe.Add(ref baseRef, idx) = val;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetIntSpanItem(Span<int> span, int index) => span[index];
+    public static int GetIntSpanItem(int* pCaps, int index) => pCaps[index];
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool IsTimedOut(long deadlineTicks) => Stopwatch.GetTimestamp() >= deadlineTicks;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void SetIntSpanItem(Span<int> span, int index, int value) => span[index] = value;
+    public static void SetIntSpanItem(int* pCaps, int index, int value) => pCaps[index] = value;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void FillCaptureReset(Span<int> regs, int count)
+    public static void FillCaptureReset(int* pCaps, int count)
     {
-        if (count > 2) regs.Slice(2, count - 2).Fill(-1);
+        if (count > 2) new Span<int>(pCaps + 2, count - 2).Fill(-1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static char ReadChar(ref char textRef, int pos) => Unsafe.Add(ref textRef, pos);
+    public static char ReadChar(char* pText, int pos) => pText[pos];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint ReadUInt32(ref char textRef, int pos) =>
-        Unsafe.ReadUnaligned<uint>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, pos)));
+    public static uint ReadUInt32(char* pText, int pos) => Unsafe.ReadUnaligned<uint>(pText + pos);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ulong ReadUInt64(ref char textRef, int pos) =>
-        Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, pos)));
+    public static ulong ReadUInt64(char* pText, int pos) => Unsafe.ReadUnaligned<ulong>(pText + pos);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int IndexOfChar(ref char textRef, int endExclusive, int startPos, char ch)
+    public static int IndexOfChar(char* pText, int endExclusive, int startPos, char ch)
     {
         if (startPos >= endExclusive) return -1;
-        int rel = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, startPos), endExclusive - startPos).IndexOf(ch);
+        int rel = new ReadOnlySpan<char>(pText + startPos, endExclusive - startPos).IndexOf(ch);
         return rel < 0 ? -1 : startPos + rel;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int IndexOfString(ref char textRef, int textLen, int startPos, string lit)
+    public static int IndexOfString(char* pText, int textLen, int startPos, string lit)
     {
         if (startPos + lit.Length > textLen) return -1;
-        int rel = SimdScanners.IndexOfLiteralFast(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, startPos), textLen - startPos), lit);
+        int rel = SimdScanners.IndexOfLiteralFast(new ReadOnlySpan<char>(pText + startPos, textLen - startPos), lit);
         return rel < 0 ? -1 : startPos + rel;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int LastIndexOfChar(ref char textRef, int minPos, int maxPosInclusive, char ch)
+    public static int LastIndexOfChar(char* pText, int minPos, int maxPosInclusive, char ch)
     {
         if (maxPosInclusive < minPos) return -1;
-        int rel = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, minPos), maxPosInclusive - minPos + 1).LastIndexOf(ch);
+        int rel = new ReadOnlySpan<char>(pText + minPos, maxPosInclusive - minPos + 1).LastIndexOf(ch);
         return rel < 0 ? -1 : minPos + rel;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int StepBackUnicodeCodePoint(ref char textRef, int minPos, int curPos)
+    public static int StepBackUnicodeCodePoint(char* pText, int minPos, int curPos)
     {
         int next = curPos - 1;
-        if (next > minPos && char.IsLowSurrogate(Unsafe.Add(ref textRef, next)) && char.IsHighSurrogate(Unsafe.Add(ref textRef, next - 1)))
+        if (next > minPos && char.IsLowSurrogate(pText[next]) && char.IsHighSurrogate(pText[next - 1]))
             next--;
         return next;
     }
@@ -166,7 +147,7 @@ public static class IlRuntimeHelpers
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int CountUnicodeNegatedPrefix(
         SimdScanners.CompiledCharClass cc,
-        ref char textRef,
+        char* pText,
         int textLen,
         int pos,
         int minCps,
@@ -176,28 +157,29 @@ public static class IlRuntimeHelpers
         int avail = textLen - pos;
         if (maxCps == int.MaxValue && minCps <= 1)
         {
-            int run = cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), avail));
+            int run = avail <= 0 ? 0 : cc.CountMatchingPrefix(new ReadOnlySpan<char>(pText + pos, avail));
             if (minCps == 0)
             {
                 minEndPos = pos;
                 return run;
             }
             if (run == 0) { minEndPos = pos; return -1; }
-            int firstStep = (run >= 2 && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos)) && char.IsLowSurrogate(Unsafe.Add(ref textRef, pos + 1))) ? 2 : 1;
+            int firstStep = (run >= 2 && char.IsHighSurrogate(pText[pos]) && char.IsLowSurrogate(pText[pos + 1])) ? 2 : 1;
             minEndPos = pos + firstStep;
             return run;
         }
 
         // Bounded code-point count (e.g. `.{0,25}`, `.{10,25}`, `.{2,4}`, `[^u-z]{13}`)
-        int maxUnits = cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), Math.Min(avail, maxCps <= 1_000_000 ? maxCps * 2 : avail)));
+        int sliceLen = Math.Min(avail, maxCps <= 1_000_000 ? maxCps * 2 : avail);
+        int maxUnits = sliceLen <= 0 ? 0 : cc.CountMatchingPrefix(new ReadOnlySpan<char>(pText + pos, sliceLen));
         int limitPos = pos + maxUnits;
         int cur = pos;
         int cps = 0;
         minEndPos = pos;
         while (cur < limitPos && cps < maxCps)
         {
-            char c = Unsafe.Add(ref textRef, cur);
-            if (char.IsHighSurrogate(c) && cur + 1 < limitPos && char.IsLowSurrogate(Unsafe.Add(ref textRef, cur + 1)))
+            char c = pText[cur];
+            if (char.IsHighSurrogate(c) && cur + 1 < limitPos && char.IsLowSurrogate(pText[cur + 1]))
                 cur += 2;
             else
                 cur += 1;
@@ -209,50 +191,51 @@ public static class IlRuntimeHelpers
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool EqualsLiteralAt(ref char textRef, int pos, string literal) =>
-        SimdScanners.EqualsLiteralAt(ref textRef, pos, literal);
+    public static bool EqualsLiteralAt(char* pText, int pos, string literal) =>
+        literal.Length == 0 || SimdScanners.EqualsLiteralAt(ref *pText, pos, literal);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool EqualsAsciiIcAt(ref char textRef, int pos, SimdScanners.AsciiIgnoreCaseLiteral lit) =>
-        SimdScanners.EqualsAsciiIgnoreCaseAt(ref textRef, pos, lit);
+    public static bool EqualsAsciiIcAt(char* pText, int pos, SimdScanners.AsciiIgnoreCaseLiteral lit) =>
+        lit.Length == 0 || SimdScanners.EqualsAsciiIgnoreCaseAt(ref *pText, pos, lit);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool EqualsGeneralLiteralAt(ref char textRef, int textLen, int pos, string lit, bool ic, bool uMode, bool hasLoneSurr)
+    public static bool EqualsGeneralLiteralAt(char* pText, int textLen, int pos, string lit, bool ic, bool uMode, bool hasLoneSurr)
     {
         int nLen = lit.Length;
+        if (nLen == 0) return true;
         if (pos + nLen > textLen) return false;
         if (hasLoneSurr && uMode)
         {
-            if (char.IsLowSurrogate(lit[0]) && pos > 0 && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos - 1)))
+            if (char.IsLowSurrogate(lit[0]) && pos > 0 && char.IsHighSurrogate(pText[pos - 1]))
                 return false;
-            if (char.IsHighSurrogate(lit[^1]) && pos + nLen < textLen && char.IsLowSurrogate(Unsafe.Add(ref textRef, pos + nLen)))
+            if (char.IsHighSurrogate(lit[^1]) && pos + nLen < textLen && char.IsLowSurrogate(pText[pos + nLen]))
                 return false;
         }
         return ic
-            ? SimdScanners.EqualsUnicodeIgnoreCaseAt(ref textRef, textLen, pos, lit, uMode)
-            : SimdScanners.EqualsLiteralAt(ref textRef, pos, lit);
+            ? SimdScanners.EqualsUnicodeIgnoreCaseAt(ref *pText, textLen, pos, lit, uMode)
+            : SimdScanners.EqualsLiteralAt(ref *pText, pos, lit);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool MatchCharClassBmp(SimdScanners.CompiledCharClass cc, char c) => cc.MatchesBmp(c);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int MatchCharClassUnicode(SimdScanners.CompiledCharClass cc, ref char textRef, int textLen, int pos)
+    public static int MatchCharClassUnicode(SimdScanners.CompiledCharClass cc, char* pText, int textLen, int pos)
     {
         if (pos >= textLen) return 0;
-        char c = Unsafe.Add(ref textRef, pos);
+        char c = pText[pos];
         int cp = c;
         int step = 1;
         if (char.IsHighSurrogate(c) && pos + 1 < textLen)
         {
-            char lo = Unsafe.Add(ref textRef, pos + 1);
+            char lo = pText[pos + 1];
             if (char.IsLowSurrogate(lo))
             {
                 cp = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
                 step = 2;
             }
         }
-        else if (char.IsLowSurrogate(c) && pos > 0 && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos - 1)))
+        else if (char.IsLowSurrogate(c) && pos > 0 && char.IsHighSurrogate(pText[pos - 1]))
         {
             return 0;
         }
@@ -260,9 +243,10 @@ public static class IlRuntimeHelpers
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int CountCharClassPrefix(SimdScanners.CompiledCharClass cc, ref char textRef, int pos, int maxLen)
+    public static int CountCharClassPrefix(SimdScanners.CompiledCharClass cc, char* pText, int pos, int maxLen)
     {
-        return cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), maxLen));
+        if (maxLen <= 0) return 0;
+        return cc.CountMatchingPrefix(new ReadOnlySpan<char>(pText + pos, maxLen));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -272,39 +256,40 @@ public static class IlRuntimeHelpers
     public static bool IsNotWhiteSpace(char c) => !UnicodeData.IsWhiteSpace(c);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsWordBoundary(ref char textRef, int textLen, int pos, bool unicodeIgnoreCase)
+    public static bool IsWordBoundary(char* pText, int textLen, int pos, bool unicodeIgnoreCase)
     {
-        bool prevW = pos > 0 && UnicodeData.IsWordChar(Unsafe.Add(ref textRef, pos - 1), unicodeIgnoreCase);
-        bool nextW = pos < textLen && UnicodeData.IsWordChar(Unsafe.Add(ref textRef, pos), unicodeIgnoreCase);
+        bool prevW = pos > 0 && UnicodeData.IsWordChar(pText[pos - 1], unicodeIgnoreCase);
+        bool nextW = pos < textLen && UnicodeData.IsWordChar(pText[pos], unicodeIgnoreCase);
         return prevW != nextW;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int FindNextCandidate(Prefilter prefilter, ReadOnlySpan<char> text, int pos, int minLen, out int failAdvanceTo)
+    public static int FindNextCandidate(Prefilter prefilter, char* pText, int textLen, int pos, int minLen, out int failAdvanceTo)
     {
-        return prefilter.FindNextCandidate(text, pos, minLen, out failAdvanceTo);
+        var span = textLen == 0 ? ReadOnlySpan<char>.Empty : new ReadOnlySpan<char>(pText, textLen);
+        return prefilter.FindNextCandidate(span, pos, minLen, out failAdvanceTo);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int AdvanceUnicodePos(ref char textRef, int textLen, int pos)
+    public static int AdvanceUnicodePos(char* pText, int textLen, int pos)
     {
         if (pos < textLen && pos > 0
-            && char.IsLowSurrogate(Unsafe.Add(ref textRef, pos))
-            && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos - 1)))
+            && char.IsLowSurrogate(pText[pos])
+            && char.IsHighSurrogate(pText[pos - 1]))
         {
             return pos + 1;
         }
         return pos;
     }
 
-    public static int MatchBackRefForward(ref char textRef, int textLen, int pos, Span<int> capRegs, BackRefInfo br)
+    public static int MatchBackRefForward(char* pText, int textLen, int pos, int* pCaps, BackRefInfo br)
     {
         int capStart = -1, capEnd = -1;
         var indices = br.CaptureIndices;
         for (int k = 0; k < indices.Length; k++)
         {
-            int s = capRegs[indices[k] * 2];
-            int e = capRegs[indices[k] * 2 + 1];
+            int s = pCaps[indices[k] * 2];
+            int e = pCaps[indices[k] * 2 + 1];
             if (s >= 0 && e >= 0) { capStart = s; capEnd = e; break; }
         }
         if (capStart < 0) return pos;
@@ -316,15 +301,15 @@ public static class IlRuntimeHelpers
         {
             if (br.UnicodeMode)
             {
-                char first = Unsafe.Add(ref textRef, capStart);
-                char last = Unsafe.Add(ref textRef, capStart + capLen - 1);
-                if (char.IsLowSurrogate(first) && pos > 0 && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos - 1)))
+                char first = pText[capStart];
+                char last = pText[capStart + capLen - 1];
+                if (char.IsLowSurrogate(first) && pos > 0 && char.IsHighSurrogate(pText[pos - 1]))
                     return -1;
-                if (char.IsHighSurrogate(last) && pos + capLen < textLen && char.IsLowSurrogate(Unsafe.Add(ref textRef, pos + capLen)))
+                if (char.IsHighSurrogate(last) && pos + capLen < textLen && char.IsLowSurrogate(pText[pos + capLen]))
                     return -1;
             }
-            var s1 = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, capStart), capLen);
-            var s2 = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen);
+            var s1 = new ReadOnlySpan<char>(pText + capStart, capLen);
+            var s2 = new ReadOnlySpan<char>(pText + pos, capLen);
             return s1.SequenceEqual(s2) ? pos + capLen : -1;
         }
 
@@ -332,8 +317,8 @@ public static class IlRuntimeHelpers
         {
             for (int i = 0; i < capLen; i++)
             {
-                char a = Unsafe.Add(ref textRef, capStart + i);
-                char b = Unsafe.Add(ref textRef, pos + i);
+                char a = pText[capStart + i];
+                char b = pText[pos + i];
                 if (a != b && UnicodeData.CanonicalizeLegacy(a) != UnicodeData.CanonicalizeLegacy(b))
                     return -1;
             }
@@ -345,12 +330,12 @@ public static class IlRuntimeHelpers
         while (si < sEnd)
         {
             if (di >= dEnd) return -1;
-            int scp = Unsafe.Add(ref textRef, si++);
-            if (char.IsHighSurrogate((char)scp) && si < sEnd && char.IsLowSurrogate(Unsafe.Add(ref textRef, si)))
-                scp = 0x10000 + ((scp - 0xD800) << 10) + (Unsafe.Add(ref textRef, si++) - 0xDC00);
-            int dcp = Unsafe.Add(ref textRef, di++);
-            if (char.IsHighSurrogate((char)dcp) && di < textLen && char.IsLowSurrogate(Unsafe.Add(ref textRef, di)))
-                dcp = 0x10000 + ((dcp - 0xD800) << 10) + (Unsafe.Add(ref textRef, di++) - 0xDC00);
+            int scp = pText[si++];
+            if (char.IsHighSurrogate((char)scp) && si < sEnd && char.IsLowSurrogate(pText[si]))
+                scp = 0x10000 + ((scp - 0xD800) << 10) + (pText[si++] - 0xDC00);
+            int dcp = pText[di++];
+            if (char.IsHighSurrogate((char)dcp) && di < textLen && char.IsLowSurrogate(pText[di]))
+                dcp = 0x10000 + ((dcp - 0xD800) << 10) + (pText[di++] - 0xDC00);
             if (scp != dcp && UnicodeData.CanonicalizeUnicode(scp) != UnicodeData.CanonicalizeUnicode(dcp))
                 return -1;
         }
@@ -358,33 +343,22 @@ public static class IlRuntimeHelpers
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static int[] SpillBtToPool(ref int curRef, int curTop, int[]? currentRented, int needed)
+    public static int[] GrowBtStack(ref int[]? btArr, int needed)
     {
-        int newSize = Math.Max(Math.Max(curTop * 2, 256), needed);
-        int[] next = ArrayPool<int>.Shared.Rent(newSize);
-        if (curTop > 0)
-        {
-            MemoryMarshal.CreateReadOnlySpan(ref curRef, curTop).CopyTo(next);
-        }
-        if (currentRented is not null)
-        {
-            ArrayPool<int>.Shared.Return(currentRented);
-        }
-        return next;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ref int GetIntArrayRef(int[] arr) => ref MemoryMarshal.GetArrayDataReference(arr);
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void ReturnBtBuffer(int[]? arr)
-    {
-        if (arr is not null) ArrayPool<int>.Shared.Return(arr);
+        int curLen = btArr?.Length ?? 0;
+        int newLen = Math.Max(needed, Math.Max(128, curLen * 2));
+        if (btArr is null)
+            btArr = new int[newLen];
+        else
+            Array.Resize(ref btArr, newLen);
+        return btArr;
     }
 }
 
 /// <summary>
 /// Tier-1 DynamicMethod IL JIT Compiler!
+/// Uses raw pinned pointers (<c>char*</c>/<c>int*</c>) for zero-bounds-check x64 codegen that runs identically
+/// on .NET 10, .NET 11, AND .NET Framework 4.8.1 (<c>netstandard2.0</c>)!
 /// Optimizations:
 /// - Direct readonly-field resource access (zero Callvirt, lazy local loading)
 /// - Inlined hot prefilters (LeadingChar, LeadingLiteral, LookbehindLiteral, StartAnchor)
@@ -406,14 +380,7 @@ public sealed class IlCompiler
     private const int BtGreedyUnicode = 7;
     private const int BtGreedyUntilChar = 8;
 
-    private static readonly MethodInfo s_getSpanRef = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetSpanRef))!;
-    private static readonly MethodInfo s_getSpanLength = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetSpanLength))!;
-    private static readonly MethodInfo s_getIntSpanRef = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetIntSpanRef))!;
-    private static readonly MethodInfo s_getIntSpanLength = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetIntSpanLength))!;
-    private static readonly MethodInfo s_readIntAt = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.ReadIntAt))!;
-    private static readonly MethodInfo s_writeIntAt = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.WriteIntAt))!;
-    private static readonly MethodInfo s_getIntArrayRef = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetIntArrayRef))!;
-    private static readonly MethodInfo s_spillBtToPool = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.SpillBtToPool))!;
+    private static readonly MethodInfo s_growBtStack = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GrowBtStack))!;
     private static readonly MethodInfo s_getIntSpanItem = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.GetIntSpanItem))!;
     private static readonly MethodInfo s_setIntSpanItem = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.SetIntSpanItem))!;
     private static readonly MethodInfo s_fillCaptureReset = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.FillCaptureReset))!;
@@ -437,7 +404,6 @@ public sealed class IlCompiler
     private static readonly MethodInfo s_findNextCand = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.FindNextCandidate))!;
     private static readonly MethodInfo s_advanceUnicodePos = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.AdvanceUnicodePos))!;
     private static readonly MethodInfo s_matchBackRef = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.MatchBackRefForward))!;
-    private static readonly MethodInfo s_returnArray = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.ReturnBtBuffer))!;
     private static readonly MethodInfo s_isTimedOut = typeof(IlRuntimeHelpers).GetMethod(nameof(IlRuntimeHelpers.IsTimedOut))!;
 
     private static readonly FieldInfo s_resPrefilter = typeof(CompiledResources).GetField(nameof(CompiledResources.Prefilter))!;
@@ -471,7 +437,6 @@ public sealed class IlCompiler
     private bool _needsBacktrack;
     private LocalBuilder? _locBtRef;
     private LocalBuilder? _locBtCap;
-    private LocalBuilder? _locBtRented;
     private LocalBuilder? _locBtTop;
     private LocalBuilder? _locBudget;
 
@@ -497,34 +462,37 @@ public sealed class IlCompiler
         AnalyzedRegExp analyzed,
         int maxExpandedNodes = RegExpOptions.DefaultMaxIlExpandedNodes)
     {
-        if (!RuntimeFeature.IsDynamicCodeSupported || maxExpandedNodes <= 0)
+        if (!Polyfill.IsDynamicCodeSupported || maxExpandedNodes <= 0)
             return null;
 
         int remainingNodes = maxExpandedNodes;
         if (!IsSupportedByIl(analyzed.OptimizedRoot, nextNode: null, ref remainingNodes, out bool needsBacktrack))
             return null;
 
+#pragma warning disable IL3050 // Guarded by Polyfill.IsDynamicCodeSupported above
         var dm = new DynamicMethod(
             name: "Regine_Tier1_Match",
             returnType: typeof(MatchStatus),
             parameterTypes:
             [
-                typeof(ReadOnlySpan<char>), // arg 0: text
-                typeof(int),                // arg 1: startIndex
-                typeof(bool),               // arg 2: sticky
-                typeof(Span<int>),          // arg 3: captureRegisters
-                typeof(CompiledResources),  // arg 4: resources
-                typeof(int),                // arg 5: backtrackBudget
-                typeof(Span<int>),          // arg 6: btInitial (caller stackalloc!)
-                typeof(long),               // arg 7: deadlineTicks (0 = no timeout)
+                typeof(char*),                // arg 0: pText
+                typeof(int),                  // arg 1: startIndex
+                typeof(bool),                 // arg 2: sticky
+                typeof(int*),                 // arg 3: pCaps
+                typeof(CompiledResources),    // arg 4: resources
+                typeof(int),                  // arg 5: backtrackBudget
+                typeof(int[]).MakeByRefType(),// arg 6: ref btArr
+                typeof(long),                 // arg 7: deadlineTicks (0 = no timeout)
+                typeof(int),                  // arg 8: textLen
             ],
-            owner: typeof(IlCompiler),
+            m: typeof(IlCompiler).Module,
             skipVisibility: true);
+#pragma warning restore IL3050
 
         var compiler = new IlCompiler(dm.GetILGenerator(), analyzed.Parsed.Flags.IsUnicodeMode(), analyzed.Parsed.CaptureCount, needsBacktrack);
         compiler.EmitMethod(analyzed);
 
-        var del = dm.CreateDelegate<CompiledMatchDelegate>();
+        var del = (CompiledMatchDelegate)dm.CreateDelegate(typeof(CompiledMatchDelegate));
         var res = new CompiledResources(
             analyzed.Prefilter,
             compiler._literals.ToArray(),
@@ -739,7 +707,7 @@ public sealed class IlCompiler
         int minLen = analyzed.MinLength;
         int capRegsLen = (_captureCount + 1) * 2;
 
-        _locTextRef = _il.DeclareLocal(typeof(char).MakeByRefType());
+        _locTextRef = _il.DeclareLocal(typeof(char*));
         _locTextLen = _il.DeclareLocal(typeof(int));
         _locPos = _il.DeclareLocal(typeof(int));
         _locCand = _il.DeclareLocal(typeof(int));
@@ -754,9 +722,8 @@ public sealed class IlCompiler
 
         if (_needsBacktrack)
         {
-            _locBtRef = _il.DeclareLocal(typeof(int).MakeByRefType());
+            _locBtRef = _il.DeclareLocal(typeof(int[]));
             _locBtCap = _il.DeclareLocal(typeof(int));
-            _locBtRented = _il.DeclareLocal(typeof(int[]));
             _locBtTop = _il.DeclareLocal(typeof(int));
             _locBudget = _il.DeclareLocal(typeof(int));
         }
@@ -768,9 +735,8 @@ public sealed class IlCompiler
         _lblReturnBudgetExceeded = _il.DefineLabel();
         _lblReturnTimedOut = _il.DefineLabel();
 
-        // textLen = text.Length
-        _il.Emit(OpCodes.Ldarg_0);
-        _il.Emit(OpCodes.Call, s_getSpanLength);
+        // textLen = arg 8
+        _il.Emit(OpCodes.Ldarg_S, (byte)8);
         _il.Emit(OpCodes.Stloc, _locTextLen);
 
         // if ((uint)startIndex > (uint)textLen) return NoMatch
@@ -787,9 +753,8 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Bgt, _lblReturnNoMatch);
         }
 
-        // textRef = MemoryMarshal.GetReference(text)
+        // textRef = pText (arg 0)
         _il.Emit(OpCodes.Ldarg_0);
-        _il.Emit(OpCodes.Call, s_getSpanRef);
         _il.Emit(OpCodes.Stloc, _locTextRef);
 
         if (_needsBacktrack)
@@ -804,17 +769,22 @@ public sealed class IlCompiler
             _il.MarkLabel(lblBudgetOk);
             _il.Emit(OpCodes.Stloc, _locBudget!);
 
-            // Point btRef/btCap directly at caller's stackalloc Span<int> btInitial (arg 6)! Zero heap/TLS overhead!
+            // Load caller's reusable backtrack array (arg 6: ref int[]?), lazily allocating once per thread.
             _il.Emit(OpCodes.Ldarg_S, (byte)6);
-            _il.Emit(OpCodes.Call, s_getIntSpanRef);
+            _il.Emit(OpCodes.Ldind_Ref);
+            _il.Emit(OpCodes.Dup);
             _il.Emit(OpCodes.Stloc, _locBtRef!);
-
+            Label lblHasBt = _il.DefineLabel();
+            _il.Emit(OpCodes.Brtrue, lblHasBt);
             _il.Emit(OpCodes.Ldarg_S, (byte)6);
-            _il.Emit(OpCodes.Call, s_getIntSpanLength);
+            _il.Emit(OpCodes.Ldc_I4, 128);
+            _il.Emit(OpCodes.Call, s_growBtStack);
+            _il.Emit(OpCodes.Stloc, _locBtRef!);
+            _il.MarkLabel(lblHasBt);
+            _il.Emit(OpCodes.Ldloc, _locBtRef!);
+            _il.Emit(OpCodes.Ldlen);
+            _il.Emit(OpCodes.Conv_I4);
             _il.Emit(OpCodes.Stloc, _locBtCap!);
-
-            _il.Emit(OpCodes.Ldnull);
-            _il.Emit(OpCodes.Stloc, _locBtRented!);
         }
 
         _il.Emit(OpCodes.Ldarg_1);
@@ -883,15 +853,6 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Call, s_setIntSpanItem);
 
-        if (_needsBacktrack)
-        {
-            Label lblNoRet = _il.DefineLabel();
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse, lblNoRet);
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Call, s_returnArray);
-            _il.MarkLabel(lblNoRet);
-        }
         _il.Emit(OpCodes.Ldc_I4, (int)MatchStatus.Matched);
         _il.Emit(OpCodes.Ret);
 
@@ -954,41 +915,14 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Br, lblLoopTop);
 
         _il.MarkLabel(_lblReturnNoMatch);
-        if (_needsBacktrack)
-        {
-            Label lblNoRet2 = _il.DefineLabel();
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse, lblNoRet2);
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Call, s_returnArray);
-            _il.MarkLabel(lblNoRet2);
-        }
         _il.Emit(OpCodes.Ldc_I4, (int)MatchStatus.NoMatch);
         _il.Emit(OpCodes.Ret);
 
         _il.MarkLabel(_lblReturnBudgetExceeded);
-        if (_needsBacktrack)
-        {
-            Label lblNoRet3 = _il.DefineLabel();
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse, lblNoRet3);
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Call, s_returnArray);
-            _il.MarkLabel(lblNoRet3);
-        }
         _il.Emit(OpCodes.Ldc_I4, (int)MatchStatus.BacktrackLimitExceeded);
         _il.Emit(OpCodes.Ret);
 
         _il.MarkLabel(_lblReturnTimedOut);
-        if (_needsBacktrack)
-        {
-            Label lblNoRet4 = _il.DefineLabel();
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse, lblNoRet4);
-            _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Call, s_returnArray);
-            _il.MarkLabel(lblNoRet4);
-        }
         _il.Emit(OpCodes.Ldc_I4, (int)MatchStatus.TimedOut);
         _il.Emit(OpCodes.Ret);
     }
@@ -1247,7 +1181,8 @@ public sealed class IlCompiler
         // General prefilter call via direct Ldfld
         _il.Emit(OpCodes.Ldarg_S, (byte)4);
         _il.Emit(OpCodes.Ldfld, s_resPrefilter);
-        _il.Emit(OpCodes.Ldarg_0);
+        _il.Emit(OpCodes.Ldloc, _locTextRef);
+        _il.Emit(OpCodes.Ldloc, _locTextLen);
         _il.Emit(OpCodes.Ldloc, _locSearchPos);
         _il.Emit(OpCodes.Ldc_I4, minLen);
         _il.Emit(OpCodes.Ldloca, _locFailAdvance);
@@ -1280,7 +1215,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Stloc, _locBtTop!);
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp); // kind
 
         _il.Emit(OpCodes.Ldloc, _locTmp);
@@ -1323,12 +1258,12 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldarg_3);
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Call, s_setIntSpanItem);
         _il.Emit(OpCodes.Br, lblLoop);
 
@@ -1344,12 +1279,12 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locPos);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Switch, _btTargets.ToArray());
         _il.Emit(OpCodes.Br, _lblCandidateFailed);
 
@@ -1360,14 +1295,14 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locPos);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp);
 
         Label lblGreedyPop = _il.DefineLabel();
@@ -1377,7 +1312,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Ble, lblGreedyPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
@@ -1387,7 +1322,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
@@ -1413,14 +1348,14 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locPos);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp);
 
         Label lblLazyPop = _il.DefineLabel();
@@ -1430,7 +1365,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Bge, lblLazyPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
@@ -1440,7 +1375,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
@@ -1466,21 +1401,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp2);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locChar);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp3);
 
         Label lblCapEnd = _il.DefineLabel();
@@ -1518,7 +1453,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_4);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp);
 
         Label lblLazyUntilPop = _il.DefineLabel();
@@ -1534,7 +1469,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
@@ -1560,21 +1495,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locPos); // curTryPos
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp2); // minPos
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp); // btId
 
         Label lblGuPop = _il.DefineLabel();
@@ -1591,7 +1526,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locTmp2);
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Call, s_stepBackUnicode);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
@@ -1617,21 +1552,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp3); // maxSearchInclusive
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locChar); // stopChar
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp2); // minPos
 
         _il.Emit(OpCodes.Ldloc, _locTextRef);
@@ -1657,7 +1592,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_4);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_readIntAt);
+        _il.Emit(OpCodes.Ldelem_I4);
         _il.Emit(OpCodes.Stloc, _locTmp); // btId
 
         Label lblGucPop = _il.DefineLabel();
@@ -1673,7 +1608,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
@@ -1736,21 +1671,14 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtCap!);
         _il.Emit(OpCodes.Ble, lblDone);
 
-        // Spill stackalloc/current buffer to ArrayPool ONLY when btTop + extra > btCap (64)!
-        _il.Emit(OpCodes.Ldloc, _locBtRef!);
-        _il.Emit(OpCodes.Ldloc, _locBtTop!);
-        _il.Emit(OpCodes.Ldloc, _locBtRented!);
+        // Grow reusable backtrack stack array when btTop + extra > btCap!
+        _il.Emit(OpCodes.Ldarg_S, (byte)6);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4, extra);
         _il.Emit(OpCodes.Add);
-        _il.Emit(OpCodes.Call, s_spillBtToPool);
-        _il.Emit(OpCodes.Stloc, _locBtRented!);
-
-        _il.Emit(OpCodes.Ldloc, _locBtRented!);
-        _il.Emit(OpCodes.Call, s_getIntArrayRef);
+        _il.Emit(OpCodes.Call, s_growBtStack);
+        _il.Emit(OpCodes.Dup);
         _il.Emit(OpCodes.Stloc, _locBtRef!);
-
-        _il.Emit(OpCodes.Ldloc, _locBtRented!);
         _il.Emit(OpCodes.Ldlen);
         _il.Emit(OpCodes.Conv_I4);
         _il.Emit(OpCodes.Stloc, _locBtCap!);
@@ -1764,21 +1692,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4, targetId);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldloc, _locPos);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldc_I4, BtJump);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
@@ -2443,21 +2371,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4, targetId);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldloc, posLocal);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldc_I4, BtJump);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
@@ -2678,21 +2606,21 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldloc, _locBtRef!);
             _il.Emit(OpCodes.Ldloc, _locBtTop!);
             _il.Emit(OpCodes.Ldc_I4, regIdx);
-            _il.Emit(OpCodes.Call, s_writeIntAt);
+            _il.Emit(OpCodes.Stelem_I4);
 
             _il.Emit(OpCodes.Ldloc, _locBtRef!);
             _il.Emit(OpCodes.Ldloc, _locBtTop!);
             _il.Emit(OpCodes.Ldc_I4_1);
             _il.Emit(OpCodes.Add);
             _il.Emit(OpCodes.Ldloc, _locTmp);
-            _il.Emit(OpCodes.Call, s_writeIntAt);
+            _il.Emit(OpCodes.Stelem_I4);
 
             _il.Emit(OpCodes.Ldloc, _locBtRef!);
             _il.Emit(OpCodes.Ldloc, _locBtTop!);
             _il.Emit(OpCodes.Ldc_I4_2);
             _il.Emit(OpCodes.Add);
             _il.Emit(OpCodes.Ldc_I4, BtUndoCapture);
-            _il.Emit(OpCodes.Call, s_writeIntAt);
+            _il.Emit(OpCodes.Stelem_I4);
 
             _il.Emit(OpCodes.Ldloc, _locBtTop!);
             _il.Emit(OpCodes.Ldc_I4_3);
@@ -2723,21 +2651,21 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4, regIdx);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldloc, _locTmp);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldc_I4, BtUndoCapture);
-        _il.Emit(OpCodes.Call, s_writeIntAt);
+        _il.Emit(OpCodes.Stelem_I4);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_3);
@@ -3009,21 +2937,21 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4, btId);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_1);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldloc, _locTmp2);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_2);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldc_I4, (int)stopChar);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3032,14 +2960,14 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldc_I4_1);
                     _il.Emit(OpCodes.Sub);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_4);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldc_I4, BtGreedyUntilChar);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_5);
@@ -3063,7 +2991,7 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4, btId2);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3071,7 +2999,7 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldloc, _locPos);
                 if (q.Min > 0) { _il.Emit(OpCodes.Ldc_I4, q.Min); _il.Emit(OpCodes.Add); }
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3082,14 +3010,14 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldc_I4_1);
                 _il.Emit(OpCodes.Sub);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_3);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldc_I4, BtGreedyCharClass);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_4);
@@ -3160,21 +3088,21 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4, btId);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_1);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldloc, _locTmp3);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_2);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldc_I4, (int)stopChar);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3183,14 +3111,14 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldc_I4_1);
                     _il.Emit(OpCodes.Add);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_4);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldc_I4, BtLazyUntilChar);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_5);
@@ -3216,7 +3144,7 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4, btId);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3225,7 +3153,7 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldloc, _locTmp);
                     _il.Emit(OpCodes.Add);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3234,14 +3162,14 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldc_I4, q.Min + 1);
                     _il.Emit(OpCodes.Add);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtRef!);
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_3);
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Ldc_I4, BtLazyCharClass);
-                    _il.Emit(OpCodes.Call, s_writeIntAt);
+                    _il.Emit(OpCodes.Stelem_I4);
 
                     _il.Emit(OpCodes.Ldloc, _locBtTop!);
                     _il.Emit(OpCodes.Ldc_I4_4);
@@ -3328,21 +3256,21 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4, btId);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_1);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldloc, _locTmp2);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_2);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldc_I4, (int)stopChar);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3351,14 +3279,14 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locPos);
                 _il.Emit(OpCodes.Ldc_I4_1);
                 _il.Emit(OpCodes.Sub);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_4);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldc_I4, BtGreedyUntilChar);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_5);
@@ -3389,14 +3317,14 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4, btId);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_1);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldloc, _locTmp2);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -3406,14 +3334,14 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locTmp2);
                 _il.Emit(OpCodes.Ldloc, _locTmp3);
                 _il.Emit(OpCodes.Call, s_stepBackUnicode);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtRef!);
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_3);
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Ldc_I4, BtGreedyUnicode);
-                _il.Emit(OpCodes.Call, s_writeIntAt);
+                _il.Emit(OpCodes.Stelem_I4);
 
                 _il.Emit(OpCodes.Ldloc, _locBtTop!);
                 _il.Emit(OpCodes.Ldc_I4_4);

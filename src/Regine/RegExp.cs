@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Regine.Analysis;
 using Regine.Bytecode;
@@ -15,11 +16,14 @@ namespace Regine;
 /// Orchestrates all 4 execution engines:
 ///   1. Zero-Compile Specialized SIMD Fast Paths (Literal, MultiLiteral SearchValues, CharClassRun)
 ///   2. Tier-0 Irregexp Bytecode VM (instant cold first run!)
-///   3. Tier-1 DynamicMethod IL JIT (automatic tier-up on repeated runs!)
+///   3. Tier-1 DynamicMethod IL JIT (automatic tier-up on repeated runs, works on net481, net10.0, net11.0!)
 ///   4. Non-Backtracking Linear-Time Engine (Lazy DFA / PikeVM ReDoS fallback!)
 /// </summary>
 internal sealed class CompiledRegExpCore
 {
+    [ThreadStatic]
+    private static int[]? t_ilBtStack;
+
     public readonly string Source;
     public readonly RegExpFlags Flags;
     public readonly AnalyzedRegExp Analyzed;
@@ -38,7 +42,7 @@ internal sealed class CompiledRegExpCore
     private int _ticks;
     private int _tierUpState; // 0 = not started, 1 = compiling/done, 2 = ineligible
 
-    // Optional test/benchmark override to exercise the !RuntimeFeature.IsDynamicCodeSupported (NativeAOT) code path on JIT runtimes.
+    // Optional test/benchmark override to exercise the !IsDynamicCodeSupported (NativeAOT) code path on JIT runtimes.
     internal static bool DisableDynamicCodeForTesting;
 
     // Linear engine (lazily populated on ReDoS fallback, ambiguous nested quantifiers, IL-ineligible/AOT IsMatch, or Linear mode)
@@ -135,7 +139,7 @@ internal sealed class CompiledRegExpCore
 
         if (!DisableIlCompilation && MaxIlExpandedNodes > 0
             && (!IsCached || RegExpCache.IlMaxSize > 0)
-            && RuntimeFeature.IsDynamicCodeSupported && !DisableDynamicCodeForTesting)
+            && Polyfill.IsDynamicCodeSupported && !DisableDynamicCodeForTesting)
         {
             CompiledIlArtifact? compiled = IsCached
                 ? RegExpCache.TryGetCachedIl(Source, Flags, MaxIlExpandedNodes, this)
@@ -182,6 +186,55 @@ internal sealed class CompiledRegExpCore
         throw new RegExpMatchTimeoutException(Source, timeout);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private unsafe MatchStatus RunIl(
+        CompiledIlArtifact jit,
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        long deadlineTicks)
+    {
+        var res = jit.Resources;
+        if (!res.NeedsBacktrack)
+        {
+            int[]? unused = null;
+            fixed (char* pText = &MemoryMarshal.GetReference(text))
+            fixed (int* pCaps = &MemoryMarshal.GetReference(captureRegisters))
+            {
+                return jit.Delegate(pText, startIndex, sticky, pCaps, res, BacktrackBudget, ref unused, deadlineTicks, text.Length);
+            }
+        }
+        return RunIlWithThreadStaticStack(jit, text, startIndex, sticky, captureRegisters, deadlineTicks);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe MatchStatus RunIlWithThreadStaticStack(
+        CompiledIlArtifact jit,
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        long deadlineTicks)
+    {
+        var res = jit.Resources;
+        int[]? localBt = t_ilBtStack;
+        t_ilBtStack = null;
+        try
+        {
+            fixed (char* pText = &MemoryMarshal.GetReference(text))
+            fixed (int* pCaps = &MemoryMarshal.GetReference(captureRegisters))
+            {
+                return jit.Delegate(pText, startIndex, sticky, pCaps, res, BacktrackBudget, ref localBt, deadlineTicks, text.Length);
+            }
+        }
+        finally
+        {
+            if (localBt is not null && localBt.Length <= 16_384)
+                t_ilBtStack = localBt;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Execute(
         ReadOnlySpan<char> text,
         int startIndex,
@@ -225,9 +278,7 @@ internal sealed class CompiledRegExpCore
         var jit = _jitArtifact;
         if (jit is not null)
         {
-            var res = jit.Resources;
-            Span<int> btBuf = res.NeedsBacktrack ? stackalloc int[64] : default;
-            var status = jit.Delegate(text, startIndex, sticky, captureRegisters, res, BacktrackBudget, btBuf, deadlineTicks);
+            var status = RunIl(jit, text, startIndex, sticky, captureRegisters, deadlineTicks);
             if (status == MatchStatus.Matched) return true;
             if (status == MatchStatus.NoMatch) return false;
             if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
@@ -244,9 +295,7 @@ internal sealed class CompiledRegExpCore
                 jit = _jitArtifact;
                 if (jit is not null)
                 {
-                    var res = jit.Resources;
-                    Span<int> btBuf = res.NeedsBacktrack ? stackalloc int[64] : default;
-                    var status = jit.Delegate(text, startIndex, sticky, captureRegisters, res, BacktrackBudget, btBuf, deadlineTicks);
+                    var status = RunIl(jit, text, startIndex, sticky, captureRegisters, deadlineTicks);
                     if (status == MatchStatus.Matched) return true;
                     if (status == MatchStatus.NoMatch) return false;
                     if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
@@ -294,7 +343,7 @@ internal sealed class CompiledRegExpCore
         if (_jitArtifact is null && Bytecode is { IsDeterministic: true }
             && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
                 || DisableIlCompilation || MaxIlExpandedNodes <= 0
-                || !RuntimeFeature.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+                || !Polyfill.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
         {
             var detStatus = BytecodeInterpreter.IsMatchDeterministic(Bytecode, text, startIndex, sticky, deadlineTicks);
             if (detStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
@@ -338,7 +387,7 @@ internal sealed class CompiledRegExpCore
         if (!_preferLinear && _jitArtifact is null
             && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
                 || DisableIlCompilation || MaxIlExpandedNodes <= 0
-                || !RuntimeFeature.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+                || !Polyfill.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
         {
             int bcCount = BytecodeInterpreter.CountMatches(Bytecode!, text, startIndex, BacktrackBudget, deadlineTicks);
             if (bcCount >= 0) return bcCount;
@@ -408,7 +457,7 @@ internal sealed class CompiledRegExpCore
 }
 
 /// <summary>
-/// Full ECMAScript (ES2025 + Annex B) / V8-compatible Regular Expression Engine for .NET 10 and .NET 11.
+/// Full ECMAScript (ES2025 + Annex B) / V8-compatible Regular Expression Engine for .NET (netstandard2.0, net10.0, net11.0).
 /// Combines zero-compile SIMD fast paths, Tier-0 Irregexp Bytecode VM, Tier-1 DynamicMethod IL JIT,
 /// and a non-backtracking linear-time Lazy DFA / PikeVM fallback.
 /// </summary>
@@ -444,10 +493,10 @@ public sealed class RegExp
     public TimeSpan MatchTimeout => _matchTimeout;
     public bool DisableIlCompilation => _core.DisableIlCompilation;
     /// <summary>
-    /// Returns true if the current runtime supports dynamic IL emission (<see cref="RuntimeFeature.IsDynamicCodeSupported"/>).
+    /// Returns true if the current runtime supports dynamic IL emission.
     /// When false (e.g. NativeAOT), Regine automatically runs on Specialized SIMD + Bytecode VM + Lazy DFA.
     /// </summary>
-    public static bool IsDynamicCodeSupported => RuntimeFeature.IsDynamicCodeSupported && !CompiledRegExpCore.DisableDynamicCodeForTesting;
+    public static bool IsDynamicCodeSupported => Polyfill.IsDynamicCodeSupported && !CompiledRegExpCore.DisableDynamicCodeForTesting;
 
     public bool IsTier1Compiled => _core.IsTier1Compiled;
     public PrefilterKind PrefilterKind => _core.Analyzed.Prefilter.Kind;
@@ -479,7 +528,7 @@ public sealed class RegExp
 
     public RegExp(string pattern, RegExpFlags flags, RegExpOptions options)
     {
-        ArgumentNullException.ThrowIfNull(pattern);
+        Polyfill.ThrowIfNull(pattern, nameof(pattern));
         options = options.NormalizeAndValidate();
         ValidatePatternAndFlags(pattern, flags, options);
 
@@ -522,7 +571,7 @@ public sealed class RegExp
 
     private static CompiledRegExpCore GetOrCreateCore(string pattern, RegExpFlags flags, ref RegExpOptions options)
     {
-        ArgumentNullException.ThrowIfNull(pattern);
+        Polyfill.ThrowIfNull(pattern, nameof(pattern));
         options = options.NormalizeAndValidate();
         ValidatePatternAndFlags(pattern, flags, options);
         return options.UseCache
@@ -659,7 +708,7 @@ public sealed class RegExp
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Test(string input)
     {
-        ArgumentNullException.ThrowIfNull(input);
+        Polyfill.ThrowIfNull(input, nameof(input));
         if (!_global && !_sticky)
         {
             if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
@@ -707,7 +756,7 @@ public sealed class RegExp
     /// </summary>
     public RegExpMatch? Exec(string input)
     {
-        ArgumentNullException.ThrowIfNull(input);
+        Polyfill.ThrowIfNull(input, nameof(input));
         bool global = Global;
         bool sticky = Sticky;
         int startIndex = (global || sticky) ? Math.Max(0, LastIndex) : 0;
@@ -752,7 +801,7 @@ public sealed class RegExp
     /// </summary>
     public static string Escape(string input)
     {
-        ArgumentNullException.ThrowIfNull(input);
+        Polyfill.ThrowIfNull(input, nameof(input));
         if (input.Length == 0) return string.Empty;
 
         var sb = new StringBuilder(input.Length + 8);
@@ -803,7 +852,7 @@ public sealed class RegExp
     /// </summary>
     public List<RegExpMatch> MatchAll(string input)
     {
-        ArgumentNullException.ThrowIfNull(input);
+        Polyfill.ThrowIfNull(input, nameof(input));
         var results = new List<RegExpMatch>();
         int pos = 0;
         int len = input.Length;
@@ -847,11 +896,11 @@ public sealed class RegExp
     /// </summary>
     public string Replace(string input, string replacement)
     {
-        ArgumentNullException.ThrowIfNull(input);
-        ArgumentNullException.ThrowIfNull(replacement);
+        Polyfill.ThrowIfNull(input, nameof(input));
+        Polyfill.ThrowIfNull(replacement, nameof(replacement));
 
         bool global = Global;
-        bool hasDollar = replacement.Contains('$');
+        bool hasDollar = replacement.IndexOf('$') >= 0;
         int pos = 0;
         int lastCopy = 0;
         int len = input.Length;
@@ -970,7 +1019,7 @@ public sealed class RegExp
     /// </summary>
     public string[] Split(string input, int limit = int.MaxValue)
     {
-        ArgumentNullException.ThrowIfNull(input);
+        Polyfill.ThrowIfNull(input, nameof(input));
         if (limit <= 0) return [];
 
         var list = new List<string>();

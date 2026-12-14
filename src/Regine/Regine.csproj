@@ -1,16 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;net10.0;net11.0</TargetFrameworks>
     <Title>Regine</Title>
-    <Description>High-performance ECMAScript (ES2025) regular expression engine for .NET 10 and .NET 11 featuring SIMD fast paths, bytecode VM, optional DynamicMethod IL tier-up, and linear-time Lazy DFA / PikeVM ReDoS protection.</Description>
+    <Description>High-performance ECMAScript (ES2025) regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring SIMD fast paths, bytecode VM, optional DynamicMethod IL tier-up, and linear-time Lazy DFA / PikeVM ReDoS protection.</Description>
     <PackageTags>regex;regexp;ecmascript;javascript;simd;dfa;aot</PackageTags>
     <IsPackable>true</IsPackable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Optimize>true</Optimize>
-    <TieredPGO>true</TieredPGO>
+    <TieredPGO Condition="'$(TargetFramework)' != 'netstandard2.0'">true</TieredPGO>
+    <IsAotCompatible Condition="'$(TargetFramework)' != 'netstandard2.0'">true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -21,6 +22,11 @@
     <None Include="..\..\THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
     <EmbeddedResource Include="Unicode\UnicodeTables.bin" LogicalName="Regine.Unicode.UnicodeTables.bin" />
     <InternalsVisibleTo Include="Regine.Tests" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Memory" />
+    <PackageReference Include="System.Reflection.Emit.Lightweight" />
   </ItemGroup>
 
 </Project>

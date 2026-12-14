@@ -74,7 +74,7 @@ public sealed class Prefilter
                 if (pos == 0) return 0;
                 if (UnicodeData.IsLineTerminator(text[pos - 1])) return pos;
                 {
-                    int idx = text.Slice(pos).IndexOfAny(SimdScanners.LineTerminatorSearchValues);
+                    int idx = SimdScanners.IndexOfLineTerminator(text.Slice(pos));
                     if (idx < 0) return -1;
                     int next = pos + idx + 1;
                     failAdvanceTo = next + 1;
@@ -491,7 +491,7 @@ public static class PrefilterAnalyzer
             if (total > 0 && total < maxCp - 10)
             {
                 CodePointRangeOps.BuildAsciiBitmap(firstRanges, out ulong lo, out ulong hi);
-                int asciiMatchCount = System.Numerics.BitOperations.PopCount(lo) + System.Numerics.BitOperations.PopCount(hi);
+                int asciiMatchCount = Polyfill.PopCount(lo) + Polyfill.PopCount(hi);
                 bool matchesAlmostAllAscii = asciiMatchCount >= 95 && total > 1000;
                 if (!matchesAlmostAllAscii)
                 {

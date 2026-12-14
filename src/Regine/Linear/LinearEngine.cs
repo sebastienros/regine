@@ -613,7 +613,7 @@ public sealed class LinearEngine
                 ulong bits = emptySet[w];
                 while (bits != 0)
                 {
-                    int b = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                    int b = Polyfill.TrailingZeroCount(bits);
                     bits &= bits - 1;
                     if (_nfa[(w << 6) + b].Op == NfaOp.Match) { acceptsEmpty = true; break; }
                 }
@@ -757,9 +757,9 @@ public sealed class LinearEngine
             ref char textRef = ref MemoryMarshal.GetReference(text);
             int numClasses = _numClasses;
             byte[] asciiMap = _asciiClassMap;
-            ref byte asciiRef = ref MemoryMarshal.GetArrayDataReference(asciiMap);
+            ref byte asciiRef = ref Polyfill.GetArrayDataReference(asciiMap);
             int[] trans = _transitions;
-            ref int transRef = ref MemoryMarshal.GetArrayDataReference(trans);
+            ref int transRef = ref Polyfill.GetArrayDataReference(trans);
             bool isStartAnchored = _isStartAnchored;
             int startUnanchoredOff = _startStateUnanchored * numClasses;
             bool hasPrefilter = !isStartAnchored && prefilter.Kind != PrefilterKind.None;
@@ -789,7 +789,7 @@ public sealed class LinearEngine
                     if (next == TransAccept) return 1;
                     if (next == TransDead) return 0;
                     trans = _transitions;
-                    transRef = ref MemoryMarshal.GetArrayDataReference(trans);
+                    transRef = ref Polyfill.GetArrayDataReference(trans);
                     stateOff = next;
                 }
             }
@@ -811,7 +811,7 @@ public sealed class LinearEngine
                         if (next == TransAccept) return 1;
                         if (next == TransDead) return 0;
                         trans = _transitions;
-                        transRef = ref MemoryMarshal.GetArrayDataReference(trans);
+                        transRef = ref Polyfill.GetArrayDataReference(trans);
                     }
                     stateOff = next;
                     if (stateOff == startUnanchoredOff && i + 1 < len)
@@ -862,7 +862,7 @@ public sealed class LinearEngine
                     ulong bits = curSet[w];
                     while (bits != 0)
                     {
-                        int bit = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                        int bit = Polyfill.TrailingZeroCount(bits);
                         bits &= bits - 1;
                         int pc = (w << 6) + bit;
                         var inst = _nfa[pc];
@@ -930,7 +930,7 @@ public sealed class LinearEngine
                 ulong bits = set[w];
                 while (bits != 0)
                 {
-                    int b = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                    int b = Polyfill.TrailingZeroCount(bits);
                     bits &= bits - 1;
                     if (_nfa[(w << 6) + b].Op == NfaOp.Match) { accept = true; break; }
                 }
@@ -947,7 +947,7 @@ public sealed class LinearEngine
                     ulong bits = set[w];
                     while (bits != 0)
                     {
-                        int b = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                        int b = Polyfill.TrailingZeroCount(bits);
                         bits &= bits - 1;
                         EpsilonClosure(endSet, (w << 6) + b, atStart: false, atEnd: true);
                     }
@@ -957,7 +957,7 @@ public sealed class LinearEngine
                     ulong bits = endSet[w];
                     while (bits != 0)
                     {
-                        int b = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                        int b = Polyfill.TrailingZeroCount(bits);
                         bits &= bits - 1;
                         if (_nfa[(w << 6) + b].Op == NfaOp.Match) { acceptAtEnd = true; break; }
                     }
@@ -1001,9 +1001,7 @@ public sealed class LinearEngine
             public StateSetKey(ulong[] words)
             {
                 _words = words;
-                var hc = new HashCode();
-                for (int i = 0; i < words.Length; i++) hc.Add(words[i]);
-                _hash = hc.ToHashCode();
+                _hash = Polyfill.HashBytes(MemoryMarshal.AsBytes(words.AsSpan()));
             }
 
             public bool Equals(StateSetKey other)

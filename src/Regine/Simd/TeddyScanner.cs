@@ -1,9 +1,11 @@
 using System.Buffers;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if !NETSTANDARD2_0
+using System.Numerics;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+#endif
 using Regine.Unicode;
 
 namespace Regine.Simd;
@@ -12,7 +14,7 @@ namespace Regine.Simd;
 /// Hardware-accelerated AVX2 2-character UTF-16 Slim Teddy multi-literal scanner!
 /// Handles 2..64 BMP literals — case-sensitive OR case-insensitive (/i and /ui),
 /// ASCII, Cyrillic, Greek, or CJK — processing 32 UTF-16 characters per AVX2 iteration
-/// via low-byte PSHUFB nibble hashing with 8 verification buckets.
+/// via low-byte PSHUFB nibble hashing with 8 verification buckets (with low-byte bucketed fallback on netstandard2.0).
 /// </summary>
 public sealed class TeddyScanner
 {
@@ -25,6 +27,7 @@ public sealed class TeddyScanner
     // 8 verification buckets: each holds original literal indices in ascending priority order
     private readonly int[][] _buckets;
 
+#if !NETSTANDARD2_0
     // 2/3-byte Slim Teddy masks (each replicated across both 128-bit lanes of Vector256<byte>)
     private readonly Vector256<byte> _lo0;
     private readonly Vector256<byte> _hi0;
@@ -33,6 +36,7 @@ public sealed class TeddyScanner
     private readonly Vector256<byte> _lo2;
     private readonly Vector256<byte> _hi2;
     private readonly byte _fpLen; // 1, 2, or 3
+#endif
 
     // Fast scalar fallback bitmap on low byte of first char
     private readonly byte[] _firstLowByteBuckets;
@@ -40,8 +44,10 @@ public sealed class TeddyScanner
     // Precomputed ASCII-fast verification helpers when eligible
     private readonly SimdScanners.AsciiIgnoreCaseLiteral?[]? _asciiIcLits;
 
+#if !NETSTANDARD2_0
     // Precompiled R2R SearchValues<string> for small ASCII case-sensitive alternations (zero Tier-0 JIT penalty!)
     private readonly SearchValues<string>? _asciiOrdinalSv;
+#endif
 
     public int MinLength => _minLen;
     public int FixedLength => _fixedLen;
@@ -65,6 +71,8 @@ public sealed class TeddyScanner
         }
         _minLen = minLen;
         _fixedLen = fixedLen;
+
+#if !NETSTANDARD2_0
         _fpLen = minLen >= 3 ? (byte)3 : (minLen >= 2 ? (byte)2 : (byte)1);
 
         bool allAscii = !ignoreCase && literals.Length <= 8;
@@ -83,6 +91,7 @@ public sealed class TeddyScanner
         {
             _asciiOrdinalSv = SearchValues.Create(literals, StringComparison.Ordinal);
         }
+#endif
 
         var bucketLists = new List<int>[8];
         for (int b = 0; b < 8; b++) bucketLists[b] = new List<int>(2);
@@ -113,11 +122,11 @@ public sealed class TeddyScanner
             }
 
             AddCharToMask(lit[0], ignoreCase, unicodeMode, bit, lo0, hi0, _firstLowByteBuckets);
-            if (_fpLen >= 2)
+            if (minLen >= 2)
             {
                 AddCharToMask(lit[1], ignoreCase, unicodeMode, bit, lo1, hi1, null);
             }
-            if (_fpLen >= 3)
+            if (minLen >= 3)
             {
                 AddCharToMask(lit[2], ignoreCase, unicodeMode, bit, lo2, hi2, null);
             }
@@ -126,6 +135,7 @@ public sealed class TeddyScanner
         _buckets = new int[8][];
         for (int b = 0; b < 8; b++) _buckets[b] = bucketLists[b].ToArray();
 
+#if !NETSTANDARD2_0
         var vLo0 = Vector128.Create(lo0);
         var vHi0 = Vector128.Create(hi0);
         _lo0 = Vector256.Create(vLo0, vLo0);
@@ -145,6 +155,7 @@ public sealed class TeddyScanner
             _lo2 = Vector256.Create(vLo2, vLo2);
             _hi2 = Vector256.Create(vHi2, vHi2);
         }
+#endif
     }
 
     private static void AddCharToMask(
@@ -202,6 +213,7 @@ public sealed class TeddyScanner
 
         ref char hRef = ref MemoryMarshal.GetReference(haystack);
 
+#if !NETSTANDARD2_0
         if (_asciiOrdinalSv is not null)
         {
             int idx = haystack.IndexOfAny(_asciiOrdinalSv);
@@ -221,10 +233,12 @@ public sealed class TeddyScanner
             matchLength = 0;
             return -1;
         }
+#endif
 
         int lastStart = hLen - minLen;
         int i = 0;
 
+#if !NETSTANDARD2_0
         if (Avx2.IsSupported && _fpLen == 3 && hLen >= 35)
         {
             var vLo0 = _lo0;
@@ -373,6 +387,7 @@ public sealed class TeddyScanner
                 i += 32;
             }
         }
+#endif
 
         // Scalar tail (or non-AVX2 platforms)
         byte[] firstMap = _firstLowByteBuckets;
@@ -405,7 +420,7 @@ public sealed class TeddyScanner
         // Fast path: single bucket hit (most common!) — patterns in bucket are already in ascending priority order
         if ((bucketMask & (bucketMask - 1)) == 0)
         {
-            int bucket = BitOperations.TrailingZeroCount((uint)bucketMask);
+            int bucket = Polyfill.TrailingZeroCount((uint)bucketMask);
             int[] indices = _buckets[bucket];
             for (int k = 0; k < indices.Length; k++)
             {

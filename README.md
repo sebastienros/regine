@@ -1,6 +1,14 @@
-# Regine — High-Performance ECMAScript Regular Expression Engine for .NET 10 & .NET 11
+# Regine — High-Performance ECMAScript Regular Expression Engine for .NET
 
-**Regine** (*Reg*Ex + Eng*ine*) is a ground-up, clean-room ECMAScript regular expression engine in modern .NET (`net10.0` and `net11.0`) inspired by V8's tiered architecture — no source generation required — targeting full modern ECMAScript (ES2025 + ES2024 `v` flag + Annex B) semantics while beating V8 14.6 on both cold first runs and hot repeated runs.
+**Regine** (*Reg*Ex + Eng*ine*) is a ground-up, clean-room ECMAScript regular expression engine for .NET (`netstandard2.0`, `net10.0`, and `net11.0`, including `.NET Framework 4.8.1`) inspired by V8's tiered architecture — no source generation required — targeting full modern ECMAScript (ES2025 + ES2024 `v` flag + Annex B) semantics while beating V8 14.6 on both cold first runs and hot repeated runs.
+
+## Target Frameworks
+
+| Project | Target Frameworks |
+| :--- | :--- |
+| `src/Regine` | `netstandard2.0`, `net10.0`, `net11.0` |
+| `tests/Regine.Tests` | `net10.0`, `net11.0`, `net481` (Windows) |
+| `benchmarks/Regine.Benchmarks` | `net10.0`, `net11.0`, `net481` (Windows) |
 
 ## ECMAScript / V8 Feature Coverage
 
@@ -22,7 +30,7 @@
 4. **Tier-0 Irregexp Bytecode VM (`Bytecode/BytecodeInterpreter.cs`)**:
    - NativeAOT-ready (`!RuntimeFeature.IsDynamicCodeSupported` / `RegExpOptions.NoIl`) VM with `[SkipLocalsInit]`, zero-stackalloc deterministic fast path (`IsDeterministic`), SIMD superinstructions (`DisjointAltLoop`, `GreedyLoopUntilChar`, `LazyLoopUntilChar`, `AtomicLoopUnicodeNegated`, inline lookarounds), small fixed-repeat unrolling with cumulative unroll budget, and buffer-reusing `CountMatches`.
 5. **Tier-1 `DynamicMethod` IL JIT Compiler (`Compiler/IlCompiler.cs`)**:
-   - Gated behind `RuntimeFeature.IsDynamicCodeSupported` (and optional `RegExpOptions.DisableIlCompilation`), with automatic tick-based tier-up and a cumulative `MaxIlExpandedNodes` budget (default `256`) preventing exponential IL blowup on nested fixed-count repeats.
+   - Emits native x64 machine code using raw pinned `char*`/`int*` pointers so Tier-1 IL JIT runs identically on `.NET 10`, `.NET 11`, and `.NET Framework 4.8.1` (`netstandard2.0`). Gated behind `RuntimeFeature.IsDynamicCodeSupported` (and optional `RegExpOptions.DisableIlCompilation`), with automatic tick-based tier-up and a cumulative `MaxIlExpandedNodes` budget (default `256`) preventing exponential IL blowup on nested fixed-count repeats.
 6. **Non-Backtracking Linear-Time Engine (`Linear/LinearEngine.cs`)**:
    - Minterm-compressed Lazy DFA + Thompson NFA PikeVM for guaranteed $O(m \cdot n)$ ReDoS fallback and fast No-IL `IsMatch` promotion.
 7. **Lock-Free `XxHash64` Fixed-Size Caches (`RegExpCache.cs`)**:
@@ -125,7 +133,7 @@ When compiling or evaluating user-supplied patterns, pass `RegExpOptions.Untrust
 ## Usage & Commands
 
 ```powershell
-# Build & test across both net10.0 and net11.0 (CPM + native MTP v2 + xUnit v3, including V8 14.6 differential tests)
+# Build & test across all TFMs (netstandard2.0 library, net10.0, net11.0, plus net481 on Windows; CPM + native MTP v2 + xUnit v3)
 dotnet test -c Release
 
 # List all reusable BenchmarkDotNet regression suites (Cold, Cache, Hot/Search, Hot/Global, ShortString, Tiers, Comparison)

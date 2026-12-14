@@ -72,27 +72,37 @@ public class DotNetComparisonBenchmarks
         return re;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static int DotNetCount(Regex rx, string text)
+    {
+#if NETFRAMEWORK
+        return rx.Matches(text).Count;
+#else
+        return rx.Count(text.AsSpan());
+#endif
+    }
+
     [Benchmark] public int Regine_Count_Email() => _regineEmail.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_Email() => _dnEmail.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_Email() => DotNetCount(_dnEmail, _corpus);
 
     [Benchmark] public int Regine_Count_IsoDate() => _regineDate.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_IsoDate() => _dnDate.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_IsoDate() => DotNetCount(_dnDate, _corpus);
 
     [Benchmark] public int Regine_Count_Url() => _regineUrl.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_Url() => _dnUrl.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_Url() => DotNetCount(_dnUrl, _corpus);
 
     [Benchmark] public int Regine_Count_IPv4() => _regineIp.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_IPv4() => _dnIp.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_IPv4() => DotNetCount(_dnIp, _corpus);
 
     [Benchmark] public int Regine_Count_MultiLiteral() => _regineMultiLit.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_MultiLiteral() => _dnMultiLit.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_MultiLiteral() => DotNetCount(_dnMultiLit, _corpus);
 
     [Benchmark] public int Regine_Count_JsonString() => _regineJson.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_JsonString() => _dnJson.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_JsonString() => DotNetCount(_dnJson, _corpus);
 
     [Benchmark] public int Regine_Count_HtmlTag() => _regineHtml.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_HtmlTag() => _dnHtml.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_HtmlTag() => DotNetCount(_dnHtml, _corpus);
 
     [Benchmark] public int Regine_Count_Lookbehind() => _regineLookbehind.Count(_corpus.AsSpan());
-    [Benchmark] public int DotNet_Count_Lookbehind() => _dnLookbehind.Count(_corpus.AsSpan());
+    [Benchmark] public int DotNet_Count_Lookbehind() => DotNetCount(_dnLookbehind, _corpus);
 }

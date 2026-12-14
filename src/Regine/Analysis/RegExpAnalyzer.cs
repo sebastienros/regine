@@ -521,17 +521,17 @@ public static class RegExpAnalyzer
         {
             return count == a.Text.Length
                 ? EmptyNode.Instance
-                : new AtomNode(a.Text[count..], a.IgnoreCase, a.UnicodeMode);
+                : new AtomNode(a.Text.Substring(count), a.IgnoreCase, a.UnicodeMode);
         }
         if (node is SequenceNode s && s.Items[0] is AtomNode first)
         {
             if (count == first.Text.Length)
             {
                 if (s.Items.Length == 2) return s.Items[1];
-                return new SequenceNode(s.Items[1..]);
+                return new SequenceNode(s.Items.AsSpan(1).ToArray());
             }
             var copy = (RegExpNode[])s.Items.Clone();
-            copy[0] = new AtomNode(first.Text[count..], first.IgnoreCase, first.UnicodeMode);
+            copy[0] = new AtomNode(first.Text.Substring(count), first.IgnoreCase, first.UnicodeMode);
             return new SequenceNode(copy);
         }
         return node;

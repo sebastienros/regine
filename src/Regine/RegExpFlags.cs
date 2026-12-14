@@ -66,7 +66,7 @@ public static class RegExpFlagsExtensions
         if ((flags & RegExpFlags.Unicode) != 0) buf[len++] = 'u';
         if ((flags & RegExpFlags.UnicodeSets) != 0) buf[len++] = 'v';
         if ((flags & RegExpFlags.Sticky) != 0) buf[len++] = 'y';
-        return new string(buf[..len]);
+        return buf.Slice(0, len).ToString();
     }
 
     public static bool IsUnicodeMode(this RegExpFlags flags) =>

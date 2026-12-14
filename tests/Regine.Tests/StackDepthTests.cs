@@ -222,7 +222,7 @@ public class StackDepthTests
     [Fact]
     public void WidePatterns_AlternationsGroupsAndLongLiterals_SucceedOn256KbStack()
     {
-        string wideAlt = "^(?:" + string.Join('|', Enumerable.Range(0, 5000).Select(i => $"w{i}")) + ")$";
+        string wideAlt = "^(?:" + string.Join("|", Enumerable.Range(0, 5000).Select(i => $"w{i}")) + ")$";
         string wideGroups = Repeat("(a)", 2000);
         string longLiteral = new string('x', 20000);
 

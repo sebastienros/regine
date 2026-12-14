@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Regine.Compiler;
@@ -307,7 +306,7 @@ public static class RegExpCache
             | ((options.DisableIlCompilation ? 1UL : 0UL) << 24)
             | ((ulong)(uint)options.MaxIlExpandedNodes << 32);
         seed ^= ((ulong)(uint)options.BacktrackBudget * 0x9E3779B97F4A7C15UL)
-            ^ BitOperations.RotateLeft((ulong)(uint)options.TierUpThreshold, 19);
+            ^ Polyfill.RotateLeft((ulong)(uint)options.TierUpThreshold, 19);
         return XxHash64(MemoryMarshal.AsBytes(pattern.AsSpan()), seed);
     }
 
@@ -352,10 +351,10 @@ public static class RegExpCache
             }
             while (offset <= limit);
 
-            hash = BitOperations.RotateLeft(v1, 1)
-                + BitOperations.RotateLeft(v2, 7)
-                + BitOperations.RotateLeft(v3, 12)
-                + BitOperations.RotateLeft(v4, 18);
+            hash = Polyfill.RotateLeft(v1, 1)
+                + Polyfill.RotateLeft(v2, 7)
+                + Polyfill.RotateLeft(v3, 12)
+                + Polyfill.RotateLeft(v4, 18);
 
             hash = MergeRound(hash, v1);
             hash = MergeRound(hash, v2);
@@ -373,21 +372,21 @@ public static class RegExpCache
         {
             ulong k1 = Round(0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, offset)));
             hash ^= k1;
-            hash = BitOperations.RotateLeft(hash, 27) * Prime1 + Prime4;
+            hash = Polyfill.RotateLeft(hash, 27) * Prime1 + Prime4;
             offset += 8;
         }
 
         if (offset + 4 <= len)
         {
             hash ^= Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, offset)) * Prime1;
-            hash = BitOperations.RotateLeft(hash, 23) * Prime2 + Prime3;
+            hash = Polyfill.RotateLeft(hash, 23) * Prime2 + Prime3;
             offset += 4;
         }
 
         while (offset < len)
         {
             hash ^= Unsafe.Add(ref src, offset) * Prime5;
-            hash = BitOperations.RotateLeft(hash, 11) * Prime1;
+            hash = Polyfill.RotateLeft(hash, 11) * Prime1;
             offset++;
         }
 
@@ -403,7 +402,7 @@ public static class RegExpCache
         static ulong Round(ulong acc, ulong input)
         {
             acc += input * Prime2;
-            acc = BitOperations.RotateLeft(acc, 31);
+            acc = Polyfill.RotateLeft(acc, 31);
             return acc * Prime1;
         }
 

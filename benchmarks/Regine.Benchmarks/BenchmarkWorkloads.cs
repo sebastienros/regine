@@ -2,13 +2,21 @@ using System.Text;
 
 namespace Regine.Benchmarks;
 
-public readonly record struct Workload(
+public readonly struct Workload(
     string Name,
     string Pattern,
     string Flags,
     string ShortInput,
     bool GlobalCount,
-    bool IsRedos = false);
+    bool IsRedos = false)
+{
+    public string Name { get; } = Name;
+    public string Pattern { get; } = Pattern;
+    public string Flags { get; } = Flags;
+    public string ShortInput { get; } = ShortInput;
+    public bool GlobalCount { get; } = GlobalCount;
+    public bool IsRedos { get; } = IsRedos;
+}
 
 public static class BenchmarkWorkloads
 {

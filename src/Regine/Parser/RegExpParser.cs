@@ -109,7 +109,7 @@ public ref struct RegExpParser
 
     private RegExpNode ParseDisjunction(bool isRoot)
     {
-        if (++_nestingDepth > MaxNestingDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        if (++_nestingDepth > MaxNestingDepth || !Polyfill.TryEnsureSufficientExecutionStack())
             throw new RegExpSyntaxException("Maximum regular expression nesting depth exceeded.", _pos);
         try
         {
@@ -396,7 +396,7 @@ public ref struct RegExpParser
         int v = cp - 0x10000;
         pair[0] = (char)(0xD800 | (v >> 10));
         pair[1] = (char)(0xDC00 | (v & 0x3FF));
-        return new AtomNode(new string(pair), IsIgnoreCase, IsUnicodeMode);
+        return new AtomNode(pair.ToString(), IsIgnoreCase, IsUnicodeMode);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1294,7 +1294,7 @@ public ref struct RegExpParser
 
     private ClassSetValue ParseClassSetExpression()
     {
-        if (++_nestingDepth > MaxNestingDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        if (++_nestingDepth > MaxNestingDepth || !Polyfill.TryEnsureSufficientExecutionStack())
             throw new RegExpSyntaxException("Maximum character class nesting depth exceeded.", _pos);
         try
         {
@@ -1626,7 +1626,11 @@ public ref struct RegExpParser
             HashSet<string>? mStrings = null;
             if (strProp.MultiCharStrings.Length > 0)
             {
+#if NETSTANDARD2_0
+                mStrings = new HashSet<string>(StringComparer.Ordinal);
+#else
                 mStrings = new HashSet<string>(strProp.MultiCharStrings.Length, StringComparer.Ordinal);
+#endif
                 for (int i = 0; i < strProp.MultiCharStrings.Length; i++)
                 {
                     string s = strProp.MultiCharStrings[i];

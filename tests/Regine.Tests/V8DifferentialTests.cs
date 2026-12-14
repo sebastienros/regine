@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Xunit;
@@ -20,11 +21,12 @@ public class V8DifferentialTests
         if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath))
             return envPath;
 
-        string exeName = OperatingSystem.IsWindows() ? "node.exe" : "node";
+        bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        string exeName = isWindows ? "node.exe" : "node";
         string? pathVar = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrEmpty(pathVar))
         {
-            foreach (string dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string dir in pathVar.Split([Path.PathSeparator], StringSplitOptions.RemoveEmptyEntries))
             {
                 string candidate = Path.Combine(dir.Trim(), exeName);
                 if (File.Exists(candidate))
@@ -32,7 +34,7 @@ public class V8DifferentialTests
             }
         }
 
-        if (OperatingSystem.IsWindows())
+        if (isWindows)
         {
             string localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
             if (Directory.Exists(localPrograms))
@@ -303,12 +305,22 @@ process.stdout.write(JSON.stringify(out));
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
+#if !NETFRAMEWORK
             StandardInputEncoding = utf8NoBom,
+#endif
             StandardOutputEncoding = utf8NoBom,
             StandardErrorEncoding = utf8NoBom,
         };
+#if NETFRAMEWORK
+        string scriptFile = Path.Combine(Path.GetTempPath(), $"regine-v8-oracle-{Guid.NewGuid():N}.js");
+        File.WriteAllText(scriptFile, script, utf8NoBom);
+        psi.Arguments = $"\"{scriptFile}\"";
+        try
+        {
+#else
         psi.ArgumentList.Add("-e");
         psi.ArgumentList.Add(script);
+#endif
 
         using var proc = Process.Start(psi)!;
         var payload = cases.Select(c => new
@@ -321,8 +333,16 @@ process.stdout.write(JSON.stringify(out));
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
 
-        proc.StandardInput.Write(JsonSerializer.Serialize(payload));
+        string payloadJson = JsonSerializer.Serialize(payload);
+#if NETFRAMEWORK
+        byte[] payloadBytes = utf8NoBom.GetBytes(payloadJson);
+        proc.StandardInput.BaseStream.Write(payloadBytes, 0, payloadBytes.Length);
+        proc.StandardInput.BaseStream.Flush();
         proc.StandardInput.Close();
+#else
+        proc.StandardInput.Write(payloadJson);
+        proc.StandardInput.Close();
+#endif
 
         string jsonOut = stdoutTask.GetAwaiter().GetResult();
         string stderr = stderrTask.GetAwaiter().GetResult();
@@ -341,6 +361,13 @@ process.stdout.write(JSON.stringify(out));
                 kv => kv.Value is null ? null : new string(kv.Value.Select(x => (char)x).ToArray())),
             Indices = r.Indices,
         }).ToArray();
+#if NETFRAMEWORK
+        }
+        finally
+        {
+            try { File.Delete(scriptFile); } catch { }
+        }
+#endif
     }
 
     private sealed class RawOracleResult

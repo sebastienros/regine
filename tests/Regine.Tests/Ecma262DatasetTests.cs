@@ -42,12 +42,21 @@ public class Ecma262DatasetTests
 
     // ---- Exact UTF-16 JSON String Unescaper (preserves lone surrogates \ud800-\udfff verbatim!) ----
 
+    private static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+#if NETFRAMEWORK
+        return bytes.Length == 0 ? string.Empty : Encoding.UTF8.GetString(bytes.ToArray());
+#else
+        return Encoding.UTF8.GetString(bytes);
+#endif
+    }
+
     private static string ReadRawJsonString(ref Utf8JsonReader reader)
     {
         ReadOnlySpan<byte> raw = reader.ValueSpan;
         int backslash = raw.IndexOf((byte)'\\');
         if (backslash < 0)
-            return Encoding.UTF8.GetString(raw);
+            return DecodeUtf8(raw);
 
         var sb = new StringBuilder(raw.Length);
         int i = 0;
@@ -58,7 +67,7 @@ public class Ecma262DatasetTests
             {
                 int start = i;
                 while (i < raw.Length && raw[i] != (byte)'\\') i++;
-                sb.Append(Encoding.UTF8.GetString(raw.Slice(start, i - start)));
+                sb.Append(DecodeUtf8(raw.Slice(start, i - start)));
                 continue;
             }
 
@@ -148,7 +157,7 @@ public class Ecma262DatasetTests
 
         foreach (string line in File.ReadLines(path))
         {
-            if (string.IsNullOrWhiteSpace(line) || !line.Contains("\"captures.jsonl\"", StringComparison.Ordinal)) continue;
+            if (string.IsNullOrWhiteSpace(line) || line.IndexOf("\"captures.jsonl\"", StringComparison.Ordinal) < 0) continue;
             var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(line));
             string? file = null, grammar = null;
             int lineNo = 0, testIdx = 0;

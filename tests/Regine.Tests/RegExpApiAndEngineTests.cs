@@ -134,10 +134,14 @@ public class RegExpApiAndEngineTests
         // Static one-shot IsMatch allocates 0 bytes on warm cache hit!
         for (int i = 0; i < 6; i++)
             _ = RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})");
+#if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
+#endif
         for (int i = 0; i < 100; i++)
             Assert.True(RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})"));
+#if !NETFRAMEWORK
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+#endif
     }
 
     [Fact]
@@ -192,7 +196,9 @@ public class RegExpApiAndEngineTests
             }
         }
 
+#if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
+#endif
         int checksum = 0;
         for (int iter = 0; iter < 500; iter++)
         {
@@ -203,10 +209,11 @@ public class RegExpApiAndEngineTests
                 checksum += patterns[i].Count(span);
             }
         }
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
         Assert.True(checksum > 0);
+#if !NETFRAMEWORK
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.Equal(0, allocated);
+#endif
     }
 
     [Fact]
@@ -390,15 +397,19 @@ public class RegExpApiAndEngineTests
 
             // Warm then verify 0 heap allocations on No-IL hot Span APIs
             for (int i = 0; i < 6; i++) { dateNoIl.IsMatch("2026-12-13"); dateNoIl.Count("2026-12-13 2027-01-01"); }
+#if !NETFRAMEWORK
             long before = GC.GetAllocatedBytesForCurrentThread();
+#endif
             for (int i = 0; i < 50; i++)
             {
                 _ = dateNoIl.IsMatch("Date: 2026-12-13".AsSpan());
                 _ = dateNoIl.Count("2026-12-13 and 2027-01-01".AsSpan());
                 _ = stickyNoIl.TryMatch("tok1 tok2 ".AsSpan(), out _);
             }
+#if !NETFRAMEWORK
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.Equal(0, allocated);
+#endif
         }
         finally
         {
@@ -511,13 +522,17 @@ public class RegExpApiAndEngineTests
                 Assert.Equal("56", m![1].Value);
                 Assert.Equal("78", m[2].Value);
             }
+#if !NETFRAMEWORK
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+#endif
             for (int iter = 0; iter < 50; iter++)
             {
                 for (int i = 0; i < 20; i++)
                     Assert.True(compiledList[i].IsMatch(inputs[i].AsSpan()));
             }
+#if !NETFRAMEWORK
             Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+#endif
 
             // IL cache survives Bytecode cache clear and reuses existing compiled IL artifact!
             RegExpCache.Clear();
@@ -616,13 +631,17 @@ public class RegExpApiAndEngineTests
         var noIlPreset = new RegExp(@"id-(\d+)", "g", RegExpOptions.NoIl);
         for (int i = 0; i < 6; i++) { noIlPreset.IsMatch("id-1"); noIlPreset.Count("id-1 id-2"); }
         Assert.False(noIlPreset.IsTier1Compiled);
+#if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
+#endif
         for (int i = 0; i < 50; i++)
         {
             _ = noIlPreset.IsMatch("prefix id-12345".AsSpan());
             _ = noIlPreset.Count("id-1 id-2 id-3".AsSpan());
         }
+#if !NETFRAMEWORK
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+#endif
 
         // 3. MaxPatternLength rejects oversized patterns before parsing
         var capOpts = new RegExpOptions { MaxPatternLength = 16 };

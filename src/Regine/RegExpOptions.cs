@@ -140,7 +140,7 @@ public readonly struct RegExpOptions
 
     /// <summary>
     /// When true, disables Tier-1 <c>DynamicMethod</c> IL generation for this expression (equivalent to running on
-    /// a runtime where <see cref="System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported"/> is false).
+    /// a runtime where <c>RuntimeFeature.IsDynamicCodeSupported</c> is false).
     /// Specialized SIMD fast paths, optimized Bytecode VM, and Lazy DFA IsMatch promotion remain active.
     /// </summary>
     public bool DisableIlCompilation { get; init; }

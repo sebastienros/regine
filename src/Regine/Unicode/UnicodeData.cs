@@ -128,7 +128,17 @@ public static class UnicodeData
         using var stream = asm.GetManifestResourceStream("Regine.Unicode.UnicodeTables.bin")
             ?? throw new InvalidOperationException("Embedded resource Regine.Unicode.UnicodeTables.bin not found.");
         byte[] bytes = new byte[stream.Length];
+#if NETSTANDARD2_0
+        int readTotal = 0;
+        while (readTotal < bytes.Length)
+        {
+            int n = stream.Read(bytes, readTotal, bytes.Length - readTotal);
+            if (n == 0) throw new EndOfStreamException("Unexpected end of UnicodeTables.bin stream.");
+            readTotal += n;
+        }
+#else
         stream.ReadExactly(bytes);
+#endif
 
         int pos = 0;
         if (bytes[0] != 0x56 || bytes[1] != 0x38 || bytes[2] != 0x55 || bytes[3] != 0x54)

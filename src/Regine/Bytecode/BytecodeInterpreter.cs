@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Regine.Analysis;
-using Regine.Compiler;
 using Regine.Simd;
 using Regine.Unicode;
 
@@ -67,7 +66,7 @@ public static class BytecodeInterpreter
             if (sticky)
             {
                 if (capRegsLen > 2) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, ref textRef, len, startIndex, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, startIndex, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     captureRegisters[0] = startIndex;
@@ -86,7 +85,7 @@ public static class BytecodeInterpreter
                 if (cand < 0) return MatchStatus.NoMatch;
 
                 if (capRegsLen > 2) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, ref textRef, len, cand, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     captureRegisters[0] = cand;
@@ -163,7 +162,7 @@ public static class BytecodeInterpreter
 
                 int budget = budgetPerMatch;
                 if (capRegsLen > 2) capRegs.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, ref textRef, len, cand, startIp: 0, capRegs, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, capRegs, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     count++;
@@ -225,7 +224,7 @@ public static class BytecodeInterpreter
         if (sticky)
         {
             if (needFill) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-            int endPos = RunDeterministicAtPosition(program, ref textRef, len, startIndex, captureRegisters);
+            int endPos = RunDeterministicAtPosition(program, text, ref textRef, len, startIndex, captureRegisters);
             if (endPos >= 0)
             {
                 captureRegisters[0] = startIndex;
@@ -249,7 +248,7 @@ public static class BytecodeInterpreter
             if (cand < 0) return MatchStatus.NoMatch;
 
             if (needFill) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-            int endPos = RunDeterministicAtPosition(program, ref textRef, len, cand, captureRegisters);
+            int endPos = RunDeterministicAtPosition(program, text, ref textRef, len, cand, captureRegisters);
             if (endPos >= 0)
             {
                 captureRegisters[0] = cand;
@@ -282,7 +281,7 @@ public static class BytecodeInterpreter
 
         ref char textRef = ref MemoryMarshal.GetReference(text);
         if (sticky)
-            return RunDeterministicAtPosition(program, ref textRef, len, startIndex, default) >= 0 ? MatchStatus.Matched : MatchStatus.NoMatch;
+            return RunDeterministicAtPosition(program, text, ref textRef, len, startIndex, default) >= 0 ? MatchStatus.Matched : MatchStatus.NoMatch;
 
         var prefilter = program.Prefilter;
         bool unicodeMode = program.UnicodeMode;
@@ -297,7 +296,7 @@ public static class BytecodeInterpreter
             int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
             if (cand < 0) return MatchStatus.NoMatch;
 
-            if (RunDeterministicAtPosition(program, ref textRef, len, cand, default) >= 0)
+            if (RunDeterministicAtPosition(program, text, ref textRef, len, cand, default) >= 0)
                 return MatchStatus.Matched;
 
             pos = failAdvanceTo > cand ? failAdvanceTo : cand + 1;
@@ -334,7 +333,7 @@ public static class BytecodeInterpreter
             int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
             if (cand < 0) break;
 
-            int endPos = RunDeterministicAtPosition(program, ref textRef, len, cand, default);
+            int endPos = RunDeterministicAtPosition(program, text, ref textRef, len, cand, default);
             if (endPos >= 0)
             {
                 count++;
@@ -364,12 +363,13 @@ public static class BytecodeInterpreter
 
     private static int RunDeterministicAtPosition(
         BytecodeProgram program,
+        ReadOnlySpan<char> text,
         ref char textRef,
         int textLen,
         int pos,
         Span<int> capRegs)
     {
-        ref int codeRef = ref MemoryMarshal.GetArrayDataReference(program.Code);
+        ref int codeRef = ref Polyfill.GetArrayDataReference(program.Code);
         string[] literals = program.Literals;
         var asciiIcLits = program.AsciiIcLiterals;
         var charClasses = program.CharClasses;
@@ -460,7 +460,7 @@ public static class BytecodeInterpreter
                             int n = 0;
                             while (n < limit && (uint)(Unsafe.Add(ref textRef, pos + n) - c0) <= rangeLen) n++;
                             if (n == 16 && capLen > 16)
-                                n += cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos + 16), capLen - 16));
+                                n += cc.CountMatchingPrefix(text.Slice(pos + 16, capLen - 16));
                             if (n < min) return -1;
                             pos += n;
                             continue;
@@ -471,7 +471,7 @@ public static class BytecodeInterpreter
                             int n = 0;
                             while (n < limit && UnicodeData.IsAsciiWordChar(Unsafe.Add(ref textRef, pos + n))) n++;
                             if (n == 24 && capLen > 24)
-                                n += cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos + 24), capLen - 24));
+                                n += cc.CountMatchingPrefix(text.Slice(pos + 24, capLen - 24));
                             if (n < min) return -1;
                             pos += n;
                             continue;
@@ -483,7 +483,7 @@ public static class BytecodeInterpreter
                             pos += min;
                             continue;
                         }
-                        int run = cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen));
+                        int run = cc.CountMatchingPrefix(text.Slice(pos, capLen));
                         if (run < min) return -1;
                         pos += run;
                         continue;
@@ -500,7 +500,7 @@ public static class BytecodeInterpreter
                         int loopStartPos = pos;
                         while (pos < textLen)
                         {
-                            int run = cc0.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), textLen - pos));
+                            int run = cc0.CountMatchingPrefix(text.Slice(pos));
                             if (run > 0)
                             {
                                 pos += run;
@@ -533,7 +533,7 @@ public static class BytecodeInterpreter
                         var cc = charClasses[Unsafe.Add(ref codeRef, ip++)];
                         int min = Unsafe.Add(ref codeRef, ip++);
                         int max = Unsafe.Add(ref codeRef, ip++);
-                        int run = IlRuntimeHelpers.CountUnicodeNegatedPrefix(cc, ref textRef, textLen, pos, min, max, out _);
+                        int run = CountUnicodeNegatedPrefix(cc, text, ref textRef, pos, min, max, out _);
                         if (run < 0) return -1;
                         pos += run;
                         continue;
@@ -624,6 +624,7 @@ public static class BytecodeInterpreter
 
     private static MatchStatus RunAtPosition(
         BytecodeProgram program,
+        ReadOnlySpan<char> text,
         ref char textRef,
         int textLen,
         int startPos,
@@ -636,7 +637,7 @@ public static class BytecodeInterpreter
         long deadlineTicks,
         out int endPos)
     {
-        ref int codeRef = ref MemoryMarshal.GetArrayDataReference(program.Code);
+        ref int codeRef = ref Polyfill.GetArrayDataReference(program.Code);
         string[] literals = program.Literals;
         var asciiIcLits = program.AsciiIcLiterals;
         var charClasses = program.CharClasses;
@@ -884,7 +885,7 @@ public static class BytecodeInterpreter
                             pos += min;
                             continue;
                         }
-                        int run = cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen));
+                        int run = cc.CountMatchingPrefix(text.Slice(pos, capLen));
                         if (run < min) goto Backtrack;
                         pos += run;
                         continue;
@@ -901,7 +902,7 @@ public static class BytecodeInterpreter
                         int capLen = max < avail ? max : avail;
                         int run = capLen == 0 ? 0
                             : (capLen == 1 ? (cc.MatchesBmp(Unsafe.Add(ref textRef, pos)) ? 1 : 0)
-                                : cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen)));
+                                : cc.CountMatchingPrefix(text.Slice(pos, capLen)));
                         if (run < min) goto Backtrack;
                         if (run > min)
                         {
@@ -926,7 +927,7 @@ public static class BytecodeInterpreter
                         int capLen = max < avail ? max : avail;
                         int run = capLen == 0 ? 0
                             : (capLen == 1 ? (cc.MatchesBmp(Unsafe.Add(ref textRef, pos)) ? 1 : 0)
-                                : cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen)));
+                                : cc.CountMatchingPrefix(text.Slice(pos, capLen)));
                         if (run < min) goto Backtrack;
                         if (run > min)
                         {
@@ -959,7 +960,7 @@ public static class BytecodeInterpreter
                         int loopStartPos = pos;
                         while (pos < textLen)
                         {
-                            int run = cc0.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), textLen - pos));
+                            int run = cc0.CountMatchingPrefix(text.Slice(pos));
                             if (run > 0)
                             {
                                 pos += run;
@@ -1000,13 +1001,13 @@ public static class BytecodeInterpreter
                         int capLen = max < avail ? max : avail;
                         int run = capLen == 0 ? 0
                             : (capLen == 1 ? (cc.MatchesBmp(Unsafe.Add(ref textRef, pos)) ? 1 : 0)
-                                : cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen)));
+                                : cc.CountMatchingPrefix(text.Slice(pos, capLen)));
                         if (run < min) goto Backtrack;
 
                         int minPos = pos + min;
                         int maxPos = pos + run;
                         int endExcl = maxPos + 1 < textLen ? maxPos + 1 : textLen;
-                        int hit = IlRuntimeHelpers.IndexOfChar(ref textRef, endExcl, minPos, stopCh);
+                        int hit = IndexOfChar(text, endExcl, minPos, stopCh);
                         if (hit < 0) goto Backtrack;
 
                         if (hit < maxPos)
@@ -1037,18 +1038,18 @@ public static class BytecodeInterpreter
                             int avail = textLen - pos;
                             if (avail < min) goto Backtrack;
                             int capLen = max < avail ? max : avail;
-                            run = cc.CountMatchingPrefix(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, pos), capLen));
+                            run = cc.CountMatchingPrefix(text.Slice(pos, capLen));
                             if (run < min) goto Backtrack;
                             minPos = pos + min;
                         }
                         else
                         {
-                            run = IlRuntimeHelpers.CountUnicodeNegatedPrefix(cc, ref textRef, textLen, pos, min, max, out minPos);
+                            run = CountUnicodeNegatedPrefix(cc, text, ref textRef, pos, min, max, out minPos);
                             if (run < 0) goto Backtrack;
                         }
 
                         int maxIncl = pos + run < textLen ? pos + run : textLen - 1;
-                        int hit = IlRuntimeHelpers.LastIndexOfChar(ref textRef, minPos, maxIncl, stopCh);
+                        int hit = LastIndexOfChar(text, minPos, maxIncl, stopCh);
                         if (hit < 0) goto Backtrack;
 
                         if (hit > minPos)
@@ -1069,7 +1070,7 @@ public static class BytecodeInterpreter
                         var cc = charClasses[Unsafe.Add(ref codeRef, ip++)];
                         int min = Unsafe.Add(ref codeRef, ip++);
                         int max = Unsafe.Add(ref codeRef, ip++);
-                        int run = IlRuntimeHelpers.CountUnicodeNegatedPrefix(cc, ref textRef, textLen, pos, min, max, out _);
+                        int run = CountUnicodeNegatedPrefix(cc, text, ref textRef, pos, min, max, out _);
                         if (run < 0) goto Backtrack;
                         pos += run;
                         continue;
@@ -1081,7 +1082,7 @@ public static class BytecodeInterpreter
                         int min = Unsafe.Add(ref codeRef, ip++);
                         int max = Unsafe.Add(ref codeRef, ip++);
                         int afterIp = Unsafe.Add(ref codeRef, ip++);
-                        int run = IlRuntimeHelpers.CountUnicodeNegatedPrefix(cc, ref textRef, textLen, pos, min, max, out int minEndPos);
+                        int run = CountUnicodeNegatedPrefix(cc, text, ref textRef, pos, min, max, out int minEndPos);
                         if (run < 0) goto Backtrack;
                         int maxEndPos = pos + run;
                         if (maxEndPos > minEndPos)
@@ -1089,7 +1090,7 @@ public static class BytecodeInterpreter
                             EnsureBtCapacity(ref btStack, ref rentedBt, btTop + 4);
                             btStack[btTop++] = afterIp;
                             btStack[btTop++] = minEndPos;
-                            btStack[btTop++] = IlRuntimeHelpers.StepBackUnicodeCodePoint(ref textRef, minEndPos, maxEndPos);
+                            btStack[btTop++] = StepBackUnicodeCodePoint(ref textRef, minEndPos, maxEndPos);
                             btStack[btTop++] = BtGreedyUnicode;
                         }
                         pos = maxEndPos;
@@ -1325,7 +1326,7 @@ public static class BytecodeInterpreter
                         int matchStart = dir > 0 ? pos : pos - capLen;
                         if (matchStart < 0 || matchStart + capLen > textLen) goto Backtrack;
 
-                        if (MatchSlice(ref textRef, textLen, capStart, matchStart, capLen, br.IgnoreCase, br.UnicodeMode))
+                        if (MatchSlice(text, ref textRef, textLen, capStart, matchStart, capLen, br.IgnoreCase, br.UnicodeMode))
                         {
                             pos = dir > 0 ? pos + capLen : matchStart;
                             continue;
@@ -1342,7 +1343,7 @@ public static class BytecodeInterpreter
                         int afterIp = Unsafe.Add(ref codeRef, ip++);
 
                         var subStatus = ExecuteLookaroundSubVm(
-                            program, ref textRef, textLen, pos, bodyStartIp,
+                            program, text, ref textRef, textLen, pos, bodyStartIp,
                             isPositive, capStart, capEnd,
                             capRegs, loopRegs.Length,
                             ref btStack, ref rentedBt, ref btTop,
@@ -1463,7 +1464,7 @@ public static class BytecodeInterpreter
                             int maxPos = btStack[btTop - 3];
                             int afterIp = btStack[btTop - 4];
                             int endExcl = maxPos + 1 < textLen ? maxPos + 1 : textLen;
-                            int hit = IlRuntimeHelpers.IndexOfChar(ref textRef, endExcl, searchFrom, stopCh);
+                            int hit = IndexOfChar(text, endExcl, searchFrom, stopCh);
                             if (hit < 0)
                             {
                                 btTop -= 4;
@@ -1494,7 +1495,7 @@ public static class BytecodeInterpreter
                             int afterIp = btStack[btTop - 3];
                             if (tryPos > minPos)
                             {
-                                btStack[btTop - 1] = IlRuntimeHelpers.StepBackUnicodeCodePoint(ref textRef, minPos, tryPos);
+                                btStack[btTop - 1] = StepBackUnicodeCodePoint(ref textRef, minPos, tryPos);
                                 btTop++;
                             }
                             else
@@ -1516,7 +1517,7 @@ public static class BytecodeInterpreter
                             char stopCh = (char)btStack[btTop - 2];
                             int minPos = btStack[btTop - 3];
                             int afterIp = btStack[btTop - 4];
-                            int hit = IlRuntimeHelpers.LastIndexOfChar(ref textRef, minPos, maxIncl, stopCh);
+                            int hit = LastIndexOfChar(text, minPos, maxIncl, stopCh);
                             if (hit < 0)
                             {
                                 btTop -= 4;
@@ -1545,7 +1546,7 @@ public static class BytecodeInterpreter
         }
     }
 
-    private static bool MatchSlice(ref char textRef, int textLen, int srcStart, int dstStart, int length, bool ignoreCase, bool unicodeMode)
+    private static bool MatchSlice(ReadOnlySpan<char> text, ref char textRef, int textLen, int srcStart, int dstStart, int length, bool ignoreCase, bool unicodeMode)
     {
         if (!ignoreCase)
         {
@@ -1559,8 +1560,8 @@ public static class BytecodeInterpreter
                 if (char.IsHighSurrogate(last) && dstStart + length < textLen && char.IsLowSurrogate(Unsafe.Add(ref textRef, dstStart + length)))
                     return false;
             }
-            var s1 = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, srcStart), length);
-            var s2 = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref textRef, dstStart), length);
+            var s1 = text.Slice(srcStart, length);
+            var s2 = text.Slice(dstStart, length);
             return s1.SequenceEqual(s2);
         }
 
@@ -1599,6 +1600,7 @@ public static class BytecodeInterpreter
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static MatchStatus ExecuteLookaroundSubVm(
         BytecodeProgram program,
+        ReadOnlySpan<char> text,
         ref char textRef,
         int textLen,
         int pos,
@@ -1630,7 +1632,7 @@ public static class BytecodeInterpreter
         MatchStatus subStatus;
         try
         {
-            subStatus = RunAtPosition(program, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, deadlineTicks, out _);
+            subStatus = RunAtPosition(program, text, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, deadlineTicks, out _);
         }
         finally
         {
@@ -1673,6 +1675,75 @@ public static class BytecodeInterpreter
             lookaroundSucceeded = !bodyMatched;
         }
         return MatchStatus.Matched;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int IndexOfChar(ReadOnlySpan<char> text, int endExclusive, int startPos, char ch)
+    {
+        if (startPos >= endExclusive) return -1;
+        int rel = text.Slice(startPos, endExclusive - startPos).IndexOf(ch);
+        return rel < 0 ? -1 : startPos + rel;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int LastIndexOfChar(ReadOnlySpan<char> text, int minPos, int maxPosInclusive, char ch)
+    {
+        if (maxPosInclusive < minPos) return -1;
+        int rel = text.Slice(minPos, maxPosInclusive - minPos + 1).LastIndexOf(ch);
+        return rel < 0 ? -1 : minPos + rel;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int StepBackUnicodeCodePoint(ref char textRef, int minPos, int curPos)
+    {
+        int next = curPos - 1;
+        if (next > minPos && char.IsLowSurrogate(Unsafe.Add(ref textRef, next)) && char.IsHighSurrogate(Unsafe.Add(ref textRef, next - 1)))
+            next--;
+        return next;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CountUnicodeNegatedPrefix(
+        SimdScanners.CompiledCharClass cc,
+        ReadOnlySpan<char> text,
+        ref char textRef,
+        int pos,
+        int minCps,
+        int maxCps,
+        out int minEndPos)
+    {
+        int avail = text.Length - pos;
+        if (maxCps == int.MaxValue && minCps <= 1)
+        {
+            int run = cc.CountMatchingPrefix(text.Slice(pos, avail));
+            if (minCps == 0)
+            {
+                minEndPos = pos;
+                return run;
+            }
+            if (run == 0) { minEndPos = pos; return -1; }
+            int firstStep = (run >= 2 && char.IsHighSurrogate(Unsafe.Add(ref textRef, pos)) && char.IsLowSurrogate(Unsafe.Add(ref textRef, pos + 1))) ? 2 : 1;
+            minEndPos = pos + firstStep;
+            return run;
+        }
+
+        int maxUnits = cc.CountMatchingPrefix(text.Slice(pos, Math.Min(avail, maxCps <= 1_000_000 ? maxCps * 2 : avail)));
+        int limitPos = pos + maxUnits;
+        int cur = pos;
+        int cps = 0;
+        minEndPos = pos;
+        while (cur < limitPos && cps < maxCps)
+        {
+            char c = Unsafe.Add(ref textRef, cur);
+            if (char.IsHighSurrogate(c) && cur + 1 < limitPos && char.IsLowSurrogate(Unsafe.Add(ref textRef, cur + 1)))
+                cur += 2;
+            else
+                cur += 1;
+            cps++;
+            if (cps == minCps) minEndPos = cur;
+        }
+        if (cps < minCps) return -1;
+        return cur - pos;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
