@@ -798,7 +798,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldarg_S, (byte)5);
             _il.Emit(OpCodes.Dup);
             _il.Emit(OpCodes.Ldc_I4_0);
-            _il.Emit(OpCodes.Bgt_S, lblBudgetOk);
+            _il.Emit(OpCodes.Bgt, lblBudgetOk);
             _il.Emit(OpCodes.Pop);
             _il.Emit(OpCodes.Ldc_I4, int.MaxValue);
             _il.MarkLabel(lblBudgetOk);
@@ -832,7 +832,7 @@ public sealed class IlCompiler
 
         Label lblNotSticky = _il.DefineLabel();
         _il.Emit(OpCodes.Ldarg_2);
-        _il.Emit(OpCodes.Brfalse_S, lblNotSticky);
+        _il.Emit(OpCodes.Brfalse, lblNotSticky);
         _il.Emit(OpCodes.Ldloc, _locSearchPos);
         _il.Emit(OpCodes.Stloc, _locCand);
         _il.Emit(OpCodes.Br, lblTryMatch);
@@ -887,7 +887,7 @@ public sealed class IlCompiler
         {
             Label lblNoRet = _il.DefineLabel();
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse_S, lblNoRet);
+            _il.Emit(OpCodes.Brfalse, lblNoRet);
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
             _il.Emit(OpCodes.Call, s_returnArray);
             _il.MarkLabel(lblNoRet);
@@ -912,14 +912,14 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldarg_S, (byte)7);
         _il.Emit(OpCodes.Ldc_I4_0);
         _il.Emit(OpCodes.Conv_I8);
-        _il.Emit(OpCodes.Beq_S, lblSkipCandTimeout);
+        _il.Emit(OpCodes.Beq, lblSkipCandTimeout);
         _il.Emit(OpCodes.Ldloc, _locTimeoutCounter);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Sub);
         _il.Emit(OpCodes.Dup);
         _il.Emit(OpCodes.Stloc, _locTimeoutCounter);
         _il.Emit(OpCodes.Ldc_I4_0);
-        _il.Emit(OpCodes.Bgt_S, lblSkipCandTimeout);
+        _il.Emit(OpCodes.Bgt, lblSkipCandTimeout);
         _il.Emit(OpCodes.Ldc_I4, 256);
         _il.Emit(OpCodes.Stloc, _locTimeoutCounter);
         _il.Emit(OpCodes.Ldarg_S, (byte)7);
@@ -931,12 +931,12 @@ public sealed class IlCompiler
         Label lblAfterAdv = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locFailAdvance);
         _il.Emit(OpCodes.Ldloc, _locCand);
-        _il.Emit(OpCodes.Bgt_S, lblUseFailAdv);
+        _il.Emit(OpCodes.Bgt, lblUseFailAdv);
         _il.Emit(OpCodes.Ldloc, _locCand);
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locSearchPos);
-        _il.Emit(OpCodes.Br_S, lblAfterAdv);
+        _il.Emit(OpCodes.Br, lblAfterAdv);
         _il.MarkLabel(lblUseFailAdv);
         _il.Emit(OpCodes.Ldloc, _locFailAdvance);
         _il.Emit(OpCodes.Stloc, _locSearchPos);
@@ -958,7 +958,7 @@ public sealed class IlCompiler
         {
             Label lblNoRet2 = _il.DefineLabel();
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse_S, lblNoRet2);
+            _il.Emit(OpCodes.Brfalse, lblNoRet2);
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
             _il.Emit(OpCodes.Call, s_returnArray);
             _il.MarkLabel(lblNoRet2);
@@ -971,7 +971,7 @@ public sealed class IlCompiler
         {
             Label lblNoRet3 = _il.DefineLabel();
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse_S, lblNoRet3);
+            _il.Emit(OpCodes.Brfalse, lblNoRet3);
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
             _il.Emit(OpCodes.Call, s_returnArray);
             _il.MarkLabel(lblNoRet3);
@@ -984,7 +984,7 @@ public sealed class IlCompiler
         {
             Label lblNoRet4 = _il.DefineLabel();
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
-            _il.Emit(OpCodes.Brfalse_S, lblNoRet4);
+            _il.Emit(OpCodes.Brfalse, lblNoRet4);
             _il.Emit(OpCodes.Ldloc, _locBtRented!);
             _il.Emit(OpCodes.Call, s_returnArray);
             _il.MarkLabel(lblNoRet4);
@@ -1091,7 +1091,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Sub);
             _il.Emit(OpCodes.Dup);
             _il.Emit(OpCodes.Ldc_I4_0);
-            _il.Emit(OpCodes.Bge_S, lblSearch);
+            _il.Emit(OpCodes.Bge, lblSearch);
             _il.Emit(OpCodes.Pop);
             _il.MarkLabel(lblZero);
             _il.Emit(OpCodes.Ldc_I4_0);
@@ -1180,7 +1180,7 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Sub);
                 _il.Emit(OpCodes.Dup);
                 _il.Emit(OpCodes.Ldloc, _locSearchPos);
-                _il.Emit(OpCodes.Bge_S, lblMinReady);
+                _il.Emit(OpCodes.Bge, lblMinReady);
                 _il.Emit(OpCodes.Pop);
                 _il.MarkLabel(lblUseSearchPos);
                 _il.Emit(OpCodes.Ldloc, _locSearchPos);
@@ -1195,7 +1195,7 @@ public sealed class IlCompiler
             _il.MarkLabel(lblBackWalk);
             _il.Emit(OpCodes.Ldloc, _locCand);
             _il.Emit(OpCodes.Ldloc, _locTmp2);
-            _il.Emit(OpCodes.Ble_S, lblBackWalkDone);
+            _il.Emit(OpCodes.Ble, lblBackWalkDone);
 
             _il.Emit(OpCodes.Ldloc, _locTextRef);
             _il.Emit(OpCodes.Ldloc, _locCand);
@@ -1209,7 +1209,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldc_I4_1);
             _il.Emit(OpCodes.Sub);
             _il.Emit(OpCodes.Stloc, _locCand);
-            _il.Emit(OpCodes.Br_S, lblBackWalk);
+            _il.Emit(OpCodes.Br, lblBackWalk);
 
             _il.MarkLabel(lblBackWalkDone);
             // if (litPos - cur >= pMin) goto FoundCand
@@ -1217,7 +1217,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldloc, _locCand);
             _il.Emit(OpCodes.Sub);
             _il.Emit(OpCodes.Ldc_I4, pMin);
-            _il.Emit(OpCodes.Bge_S, lblFoundCand);
+            _il.Emit(OpCodes.Bge, lblFoundCand);
 
             // litSearchStart = litPos + 1; continue;
             _il.Emit(OpCodes.Ldloc, _locTmp3);
@@ -1378,7 +1378,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
         _il.Emit(OpCodes.Call, s_readIntAt);
-        _il.Emit(OpCodes.Ble_S, lblGreedyPop);
+        _il.Emit(OpCodes.Ble, lblGreedyPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1393,7 +1393,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locBtTop!);
-        _il.Emit(OpCodes.Br_S, lblGreedySwitch);
+        _il.Emit(OpCodes.Br, lblGreedySwitch);
 
         _il.MarkLabel(lblGreedyPop);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1431,7 +1431,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_2);
         _il.Emit(OpCodes.Sub);
         _il.Emit(OpCodes.Call, s_readIntAt);
-        _il.Emit(OpCodes.Bge_S, lblLazyPop);
+        _il.Emit(OpCodes.Bge, lblLazyPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1446,7 +1446,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locBtTop!);
-        _il.Emit(OpCodes.Br_S, lblLazySwitch);
+        _il.Emit(OpCodes.Br, lblLazySwitch);
 
         _il.MarkLabel(lblLazyPop);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1489,7 +1489,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Dup);
         _il.Emit(OpCodes.Ldloc, _locTextLen);
-        _il.Emit(OpCodes.Ble_S, lblCapEnd);
+        _il.Emit(OpCodes.Ble, lblCapEnd);
         _il.Emit(OpCodes.Pop);
         _il.Emit(OpCodes.Ldloc, _locTextLen);
         _il.MarkLabel(lblCapEnd);
@@ -1505,7 +1505,7 @@ public sealed class IlCompiler
         Label lblFoundStop = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_0);
-        _il.Emit(OpCodes.Bge_S, lblFoundStop);
+        _il.Emit(OpCodes.Bge, lblFoundStop);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_4);
@@ -1525,7 +1525,7 @@ public sealed class IlCompiler
         Label lblLazyUntilSwitch = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldloc, _locTmp3);
-        _il.Emit(OpCodes.Bge_S, lblLazyUntilPop);
+        _il.Emit(OpCodes.Bge, lblLazyUntilPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1540,7 +1540,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locBtTop!);
-        _il.Emit(OpCodes.Br_S, lblLazyUntilSwitch);
+        _il.Emit(OpCodes.Br, lblLazyUntilSwitch);
 
         _il.MarkLabel(lblLazyUntilPop);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1581,7 +1581,7 @@ public sealed class IlCompiler
         Label lblGuSwitch = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldloc, _locTmp2);
-        _il.Emit(OpCodes.Ble_S, lblGuPop);
+        _il.Emit(OpCodes.Ble, lblGuPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1597,7 +1597,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locBtTop!);
-        _il.Emit(OpCodes.Br_S, lblGuSwitch);
+        _il.Emit(OpCodes.Br, lblGuSwitch);
 
         _il.MarkLabel(lblGuPop);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1644,7 +1644,7 @@ public sealed class IlCompiler
         Label lblGuFound = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldc_I4_0);
-        _il.Emit(OpCodes.Bge_S, lblGuFound);
+        _il.Emit(OpCodes.Bge, lblGuFound);
 
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
         _il.Emit(OpCodes.Ldc_I4_4);
@@ -1664,7 +1664,7 @@ public sealed class IlCompiler
         Label lblGucSwitch = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locPos);
         _il.Emit(OpCodes.Ldloc, _locTmp2);
-        _il.Emit(OpCodes.Ble_S, lblGucPop);
+        _il.Emit(OpCodes.Ble, lblGucPop);
 
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1679,7 +1679,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, _locBtTop!);
-        _il.Emit(OpCodes.Br_S, lblGucSwitch);
+        _il.Emit(OpCodes.Br, lblGucSwitch);
 
         _il.MarkLabel(lblGucPop);
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
@@ -1708,11 +1708,11 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldloc, _locBudget!);
         _il.Emit(OpCodes.Ldc_I4, 1023);
         _il.Emit(OpCodes.And);
-        _il.Emit(OpCodes.Brtrue_S, lblSkipBtTimeout);
+        _il.Emit(OpCodes.Brtrue, lblSkipBtTimeout);
         _il.Emit(OpCodes.Ldarg_S, (byte)7);
         _il.Emit(OpCodes.Ldc_I4_0);
         _il.Emit(OpCodes.Conv_I8);
-        _il.Emit(OpCodes.Beq_S, lblSkipBtTimeout);
+        _il.Emit(OpCodes.Beq, lblSkipBtTimeout);
         _il.Emit(OpCodes.Ldarg_S, (byte)7);
         _il.Emit(OpCodes.Call, s_isTimedOut);
         _il.Emit(OpCodes.Brtrue, _lblReturnTimedOut);
@@ -1734,7 +1734,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4, extra);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Ldloc, _locBtCap!);
-        _il.Emit(OpCodes.Ble_S, lblDone);
+        _il.Emit(OpCodes.Ble, lblDone);
 
         // Spill stackalloc/current buffer to ArrayPool ONLY when btTop + extra > btCap (64)!
         _il.Emit(OpCodes.Ldloc, _locBtRef!);
@@ -2191,6 +2191,11 @@ public sealed class IlCompiler
     {
         var ranges = cc.Ranges;
         if (cc.IsDotAllAny) return;
+        if (ranges.Length == 0)
+        {
+            _il.Emit(OpCodes.Br, lblFail);
+            return;
+        }
 
         if (ranges.Length == 1 && ranges[0].Start == ranges[0].End)
         {
@@ -2234,7 +2239,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldc_I4, 0x21);
             _il.Emit(OpCodes.Sub);
             _il.Emit(OpCodes.Ldc_I4, 0x9F - 0x21);
-            _il.Emit(OpCodes.Ble_Un_S, lblOk);
+            _il.Emit(OpCodes.Ble_Un, lblOk);
             _il.Emit(OpCodes.Ldloc, charLocal);
             _il.Emit(OpCodes.Call, s_isNotWhiteSpace);
             _il.Emit(OpCodes.Brfalse, lblFail);
@@ -2331,7 +2336,7 @@ public sealed class IlCompiler
 
             _il.Emit(OpCodes.Ldloc, charLocal);
             _il.Emit(OpCodes.Ldc_I4, 128);
-            _il.Emit(OpCodes.Bge_Un_S, lblNonAscii);
+            _il.Emit(OpCodes.Bge_Un, lblNonAscii);
 
             _il.Emit(OpCodes.Ldarg_S, (byte)4);
             _il.Emit(OpCodes.Ldfld, s_resAsciiTables);
@@ -2340,7 +2345,7 @@ public sealed class IlCompiler
             _il.Emit(OpCodes.Ldloc, charLocal);
             _il.Emit(OpCodes.Ldelem_U1);
             _il.Emit(OpCodes.Brfalse, lblFail);
-            _il.Emit(OpCodes.Br_S, lblOk);
+            _il.Emit(OpCodes.Br, lblOk);
 
             _il.MarkLabel(lblNonAscii);
             int ccIdx2 = AddCharClass(cc);
@@ -2385,7 +2390,7 @@ public sealed class IlCompiler
                 {
                     Label lblOk = _il.DefineLabel();
                     _il.Emit(OpCodes.Ldloc, _locPos);
-                    _il.Emit(OpCodes.Brfalse_S, lblOk);
+                    _il.Emit(OpCodes.Brfalse, lblOk);
                     _il.Emit(OpCodes.Ldloc, _locTextRef);
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldc_I4_1);
@@ -2402,7 +2407,7 @@ public sealed class IlCompiler
                     Label lblOk = _il.DefineLabel();
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Ldloc, _locTextLen);
-                    _il.Emit(OpCodes.Beq_S, lblOk);
+                    _il.Emit(OpCodes.Beq, lblOk);
                     _il.Emit(OpCodes.Ldloc, _locTextRef);
                     _il.Emit(OpCodes.Ldloc, _locPos);
                     _il.Emit(OpCodes.Call, s_readChar);
@@ -2658,7 +2663,7 @@ public sealed class IlCompiler
         {
             Label lblSkipUndo = _il.DefineLabel();
             _il.Emit(OpCodes.Ldloc, _locBtTop!);
-            _il.Emit(OpCodes.Brfalse_S, lblSkipUndo);
+            _il.Emit(OpCodes.Brfalse, lblSkipUndo);
 
             _il.Emit(OpCodes.Ldarg_3);
             _il.Emit(OpCodes.Ldc_I4, regIdx);
@@ -2667,7 +2672,7 @@ public sealed class IlCompiler
 
             _il.Emit(OpCodes.Ldloc, _locTmp);
             _il.Emit(OpCodes.Ldloc, _locPos);
-            _il.Emit(OpCodes.Beq_S, lblSkipUndo);
+            _il.Emit(OpCodes.Beq, lblSkipUndo);
 
             EmitEnsureBt(3);
             _il.Emit(OpCodes.Ldloc, _locBtRef!);
@@ -2707,7 +2712,7 @@ public sealed class IlCompiler
     {
         Label lblSkip = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _locBtTop!);
-        _il.Emit(OpCodes.Brfalse_S, lblSkip);
+        _il.Emit(OpCodes.Brfalse, lblSkip);
 
         _il.Emit(OpCodes.Ldarg_3);
         _il.Emit(OpCodes.Ldc_I4, regIdx);
@@ -2789,7 +2794,7 @@ public sealed class IlCompiler
                 Label lblSkip = _il.DefineLabel();
                 _il.Emit(OpCodes.Ldloc, _locPos);
                 _il.Emit(OpCodes.Ldloc, _locTextLen);
-                _il.Emit(OpCodes.Bge_S, lblSkip);
+                _il.Emit(OpCodes.Bge, lblSkip);
 
                 _il.Emit(OpCodes.Ldloc, _locTextRef);
                 _il.Emit(OpCodes.Ldloc, _locPos);
@@ -2807,7 +2812,7 @@ public sealed class IlCompiler
                 Label lblAfterOpt = _il.DefineLabel();
                 _il.Emit(OpCodes.Ldloc, _locPos);
                 _il.Emit(OpCodes.Ldloc, _locTextLen);
-                _il.Emit(OpCodes.Bge_S, lblAfterOpt);
+                _il.Emit(OpCodes.Bge, lblAfterOpt);
 
                 _il.Emit(OpCodes.Ldloc, _locTextRef);
                 _il.Emit(OpCodes.Ldloc, _locPos);
@@ -2863,7 +2868,7 @@ public sealed class IlCompiler
                 Label lblKeep = _il.DefineLabel();
                 _il.Emit(OpCodes.Dup);
                 _il.Emit(OpCodes.Ldc_I4, q.Max);
-                _il.Emit(OpCodes.Ble_S, lblKeep);
+                _il.Emit(OpCodes.Ble, lblKeep);
                 _il.Emit(OpCodes.Pop);
                 _il.Emit(OpCodes.Ldc_I4, q.Max);
                 _il.MarkLabel(lblKeep);
@@ -2892,7 +2897,7 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Ldloc, _locTmp2);
                 _il.Emit(OpCodes.Dup);
                 _il.Emit(OpCodes.Ldc_I4, 32);
-                _il.Emit(OpCodes.Ble_S, lblLimitReady);
+                _il.Emit(OpCodes.Ble, lblLimitReady);
                 _il.Emit(OpCodes.Pop);
                 _il.Emit(OpCodes.Ldc_I4, 32);
                 _il.MarkLabel(lblLimitReady);
@@ -2977,7 +2982,7 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Dup);
                     _il.Emit(OpCodes.Ldloc, _locTextLen);
-                    _il.Emit(OpCodes.Blt_S, lblMaxOk);
+                    _il.Emit(OpCodes.Blt, lblMaxOk);
                     _il.Emit(OpCodes.Pop);
                     _il.Emit(OpCodes.Ldloc, _locTextLen);
                     _il.Emit(OpCodes.Ldc_I4_1);
@@ -3127,7 +3132,7 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Add);
                     _il.Emit(OpCodes.Dup);
                     _il.Emit(OpCodes.Ldloc, _locTextLen);
-                    _il.Emit(OpCodes.Ble_S, lblCapOk);
+                    _il.Emit(OpCodes.Ble, lblCapOk);
                     _il.Emit(OpCodes.Pop);
                     _il.Emit(OpCodes.Ldloc, _locTextLen);
                     _il.MarkLabel(lblCapOk);
@@ -3296,7 +3301,7 @@ public sealed class IlCompiler
                 _il.Emit(OpCodes.Add);
                 _il.Emit(OpCodes.Dup);
                 _il.Emit(OpCodes.Ldloc, _locTextLen);
-                _il.Emit(OpCodes.Blt_S, lblMaxOk);
+                _il.Emit(OpCodes.Blt, lblMaxOk);
                 _il.Emit(OpCodes.Pop);
                 _il.Emit(OpCodes.Ldloc, _locTextLen);
                 _il.Emit(OpCodes.Ldc_I4_1);
@@ -3488,7 +3493,7 @@ public sealed class IlCompiler
         _il.MarkLabel(lblLoop);
         _il.Emit(OpCodes.Ldloc, outRunLocal);
         _il.Emit(OpCodes.Ldloc, capLenLocal);
-        _il.Emit(OpCodes.Bge_S, lblLoopEnd);
+        _il.Emit(OpCodes.Bge, lblLoopEnd);
 
         _il.Emit(OpCodes.Ldloc, _locTextRef);
         _il.Emit(OpCodes.Ldloc, _locPos);
@@ -3503,7 +3508,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_1);
         _il.Emit(OpCodes.Add);
         _il.Emit(OpCodes.Stloc, outRunLocal);
-        _il.Emit(OpCodes.Br_S, lblLoop);
+        _il.Emit(OpCodes.Br, lblLoop);
 
         _il.MarkLabel(lblLoopEnd);
     }

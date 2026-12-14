@@ -45,7 +45,8 @@ function collectRanges(pattern, flags = 'u', includeSurrogates = false) {
   return ranges;
 }
 
-// Fast collector using pre-filtered assigned code points (for properties guaranteed to be subset of Assigned)
+// Fast collector using pre-filtered assigned scalar code points (for properties guaranteed to be subset of Assigned minus surrogates)
+const assignedWithSurrogatesRanges = collectRanges('\\p{Assigned}', 'u', true);
 const assignedRanges = collectRanges('\\p{Assigned}', 'u', false);
 const assignedCps = [];
 const assignedStrs = [];
@@ -366,14 +367,15 @@ console.log(`General categories done (${(performance.now() - t0).toFixed(0)}ms)`
 
 // Collect Binary Properties
 const fullScanBinary = new Set([
-  'Any', 'Assigned', 'Default_Ignorable_Code_Point', 'Noncharacter_Code_Point', 'Pattern_Syntax', 'Pattern_White_Space'
+  'Any', 'Assigned', 'Changes_When_NFKC_Casefolded', 'Default_Ignorable_Code_Point',
+  'Extended_Pictographic', 'Noncharacter_Code_Point', 'Pattern_Syntax', 'Pattern_White_Space'
 ]);
 for (const [canon, aliases] of binaryProps) {
   let ranges;
   if (canon === 'Any') {
     ranges = [[0, MAX_CP]];
   } else if (canon === 'Assigned') {
-    ranges = assignedRanges;
+    ranges = assignedWithSurrogatesRanges;
   } else if (fullScanBinary.has(canon)) {
     ranges = collectRanges(`\\p{${canon}}`, 'u', false);
   } else {
@@ -413,135 +415,90 @@ for (const [canon, aliases] of scriptDefs) {
 console.log(`Scripts (${scCount}) & Script_Extensions done (${(performance.now() - t0).toFixed(0)}ms)`);
 
 // 6. Properties of Strings for v-flag (ECMA-262 Table 68)
-function collectVStringProperties() {
-  const emojiCps = [];
-  const emojiRe = /^\p{Emoji}$/u;
-  const eModBaseCps = [];
-  const eModBaseRe = /^\p{Emoji_Modifier_Base}$/u;
-  const eModCps = [];
-  const eModRe = /^\p{Emoji_Modifier}$/u;
+// Fetched from official Unicode 17.0 emoji-sequences.txt & emoji-zwj-sequences.txt and verified 100% against V8!
+function parseEmojiSequenceFile(text, typeFilter) {
+  const results = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.split('#')[0].trim();
+    if (!line) continue;
+    const parts = line.split(';').map(p => p.trim());
+    if (parts.length < 2) continue;
+    if (typeFilter && parts[1] !== typeFilter) continue;
+    const field = parts[0];
+    if (field.includes('..')) {
+      const [sHex, eHex] = field.split('..');
+      const s = parseInt(sHex, 16), e = parseInt(eHex, 16);
+      for (let cp = s; cp <= e; cp++) results.push(String.fromCodePoint(cp));
+    } else {
+      const cps = field.split(/\s+/).map(h => parseInt(h, 16));
+      results.push(String.fromCodePoint(...cps));
+    }
+  }
+  return results;
+}
 
+async function collectVStringProperties() {
+  const seqResp = await fetch('https://unicode.org/Public/17.0.0/emoji/emoji-sequences.txt');
+  if (!seqResp.ok) throw new Error(`Failed to fetch emoji-sequences.txt: ${seqResp.status}`);
+  const seqText = await seqResp.text();
+
+  const zwjResp = await fetch('https://unicode.org/Public/17.0.0/emoji/emoji-zwj-sequences.txt');
+  if (!zwjResp.ok) throw new Error(`Failed to fetch emoji-zwj-sequences.txt: ${zwjResp.status}`);
+  const zwjText = await zwjResp.text();
+
+  // Basic_Emoji: single code points + multi-cp sequences (cp + U+FE0F)
+  const basicRe = /^\p{Basic_Emoji}$/v;
+  const basicSingles = new Set();
+  const basicMultiSet = new Set();
+  for (const s of parseEmojiSequenceFile(seqText, 'Basic_Emoji')) {
+    if (!basicRe.test(s)) throw new Error(`V8 rejected Basic_Emoji: ${[...s].map(c => c.codePointAt(0).toString(16)).join(' ')}`);
+    const cps = [...s];
+    if (cps.length === 1) basicSingles.add(cps[0].codePointAt(0));
+    else basicMultiSet.add(s);
+  }
+  // Also scan all Emoji code points to be 100% certain no single-cp Basic_Emoji was missed
   for (let i = 0; i < assignedCps.length; i++) {
     const s = assignedStrs[i];
-    if (emojiRe.test(s)) emojiCps.push(assignedCps[i]);
-    if (eModBaseRe.test(s)) eModBaseCps.push(assignedCps[i]);
-    if (eModRe.test(s)) eModCps.push(assignedCps[i]);
+    if (basicRe.test(s)) basicSingles.add(assignedCps[i]);
+    if (basicRe.test(s + '\uFE0F')) basicMultiSet.add(s + '\uFE0F');
   }
-
-  // Basic_Emoji: single code points + code point + U+FE0F
-  const basicRe = /^\p{Basic_Emoji}$/v;
+  const basicSingleSorted = Array.from(basicSingles).sort((a, b) => a - b);
   const basicSingleRanges = [];
-  const basicMultiStrings = [];
-  {
-    let start = -1, prev = -2;
-    for (const cp of emojiCps) {
-      const s = String.fromCodePoint(cp);
-      if (basicRe.test(s)) {
-        if (cp === prev + 1) prev = cp;
-        else { if (start !== -1) basicSingleRanges.push([start, prev]); start = cp; prev = cp; }
-      }
-      const sFe0f = s + '\uFE0F';
-      if (basicRe.test(sFe0f)) {
-        basicMultiStrings.push(sFe0f);
-      }
-    }
-    if (start !== -1) basicSingleRanges.push([start, prev]);
-  }
-
-  // Emoji_Keycap_Sequence
-  const keycapRe = /^\p{Emoji_Keycap_Sequence}$/v;
-  const keycapStrings = [];
-  for (const base of ['#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) {
-    const s = base + '\uFE0F\u20E3';
-    if (keycapRe.test(s)) keycapStrings.push(s);
-  }
-
-  // RGI_Emoji_Modifier_Sequence
-  const modSeqRe = /^\p{RGI_Emoji_Modifier_Sequence}$/v;
-  const modSeqStrings = [];
-  for (const b of eModBaseCps) {
-    const bs = String.fromCodePoint(b);
-    for (const m of eModCps) {
-      const s = bs + String.fromCodePoint(m);
-      if (modSeqRe.test(s)) modSeqStrings.push(s);
+  for (const cp of basicSingleSorted) {
+    if (basicSingleRanges.length > 0 && basicSingleRanges[basicSingleRanges.length - 1][1] + 1 === cp) {
+      basicSingleRanges[basicSingleRanges.length - 1][1] = cp;
+    } else {
+      basicSingleRanges.push([cp, cp]);
     }
   }
+  const basicMultiStrings = Array.from(basicMultiSet).sort();
 
-  // RGI_Emoji_Flag_Sequence
-  const flagRe = /^\p{RGI_Emoji_Flag_Sequence}$/v;
-  const flagStrings = [];
-  for (let a = 0x1F1E6; a <= 0x1F1FF; a++) {
-    const sa = String.fromCodePoint(a);
-    for (let b = 0x1F1E6; b <= 0x1F1FF; b++) {
-      const s = sa + String.fromCodePoint(b);
-      if (flagRe.test(s)) flagStrings.push(s);
+  const collectFromFile = (text, ucdType, propName) => {
+    const re = new RegExp(`^\\p{${propName}}$`, 'v');
+    const set = new Set();
+    for (const s of parseEmojiSequenceFile(text, ucdType)) {
+      if (!re.test(s)) throw new Error(`V8 rejected ${propName}: ${[...s].map(c => c.codePointAt(0).toString(16)).join(' ')}`);
+      set.add(s);
     }
-  }
+    return Array.from(set).sort();
+  };
 
-  // RGI_Emoji_Tag_Sequence (gbeng, gbsct, gbwls)
-  const tagRe = /^\p{RGI_Emoji_Tag_Sequence}$/v;
-  const tagStrings = [];
-  const toTag = str => '\u{1F3F4}' + [...str].map(c => String.fromCodePoint(0xE0000 + c.charCodeAt(0))).join('') + '\u{E007F}';
-  for (const code of ['gbeng', 'gbsct', 'gbwls']) {
-    const s = toTag(code);
-    if (tagRe.test(s)) tagStrings.push(s);
-  }
+  const keycapStrings = collectFromFile(seqText, 'Emoji_Keycap_Sequence', 'Emoji_Keycap_Sequence');
+  const modSeqStrings = collectFromFile(seqText, 'RGI_Emoji_Modifier_Sequence', 'RGI_Emoji_Modifier_Sequence');
+  const flagStrings = collectFromFile(seqText, 'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Flag_Sequence');
+  const tagStrings = collectFromFile(seqText, 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_Tag_Sequence');
+  const zwjArr = collectFromFile(zwjText, 'RGI_Emoji_ZWJ_Sequence', 'RGI_Emoji_ZWJ_Sequence');
 
-  // RGI_Emoji_ZWJ_Sequence: probe common ZWJ compositions against V8
-  // Build curated + combinatorial set of common ZWJ sequences verified against V8
-  const zwjRe = /^\p{RGI_Emoji_ZWJ_Sequence}$/v;
-  const zwjStrings = new Set();
-  const ZWJ = '\u200D';
-  const FE0F = '\uFE0F';
-  const commonZwjSeeds = [
-    '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}',
-    '\u{1F468}\u200D\u{1F469}\u200D\u{1F466}',
-    '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}',
-    '\u{1F469}\u200D\u{1F4BB}', '\u{1F468}\u200D\u{1F4BB}', '\u{1F9D1}\u200D\u{1F4BB}',
-    '\u{1F469}\u200D\u{1F52C}', '\u{1F468}\u200D\u{1F52C}', '\u{1F9D1}\u200D\u{1F52C}',
-    '\u{1F469}\u200D\u{1F680}', '\u{1F468}\u200D\u{1F680}', '\u{1F9D1}\u200D\u{1F680}',
-    '\u{1F469}\u200D\u2695\uFE0F', '\u{1F468}\u200D\u2695\uFE0F', '\u{1F9D1}\u200D\u2695\uFE0F',
-    '\u{1F3F3}\uFE0F\u200D\u{1F308}', '\u{1F3F3}\uFE0F\u200D\u26A7\uFE0F', '\u{1F3F4}\u200D\u2620\uFE0F',
-    '\u{1F408}\u200D\u2B1B', '\u{1F43B}\u200D\u2744\uFE0F', '\u{1F426}\u200D\u{1F525}',
-    '\u2764\uFE0F\u200D\u{1F525}', '\u2764\uFE0F\u200D\u{1FA79}',
-    '\u{1F636}\u200D\u{1F32B}\uFE0F', '\u{1F62E}\u200D\u{1F4A8}', '\u{1F635}\u200D\u{1F4AB}',
-    '\u{1F642}\u200D\u2194\uFE0F', '\u{1F642}\u200D\u2195\uFE0F',
-    '\u{1F344}\u200D\u{1F7EB}', '\u{1F34B}\u200D\u{1F7E9}', '\u26D3\uFE0F\u200D\u{1F4A5}',
-  ];
-  for (const s of commonZwjSeeds) {
-    if (zwjRe.test(s)) zwjStrings.add(s);
-  }
-  // Probe 2-part ZWJ sequences among person/gender/role emojis & common second parts
-  const zwjBases = [0x1F468, 0x1F469, 0x1F9D1, 0x1F46E, 0x1F471, 0x1F473, 0x1F477, 0x1F481, 0x1F482,
-    0x1F486, 0x1F487, 0x1F645, 0x1F646, 0x1F647, 0x1F64B, 0x1F64D, 0x1F64E, 0x1F6A3, 0x1F6B4, 0x1F6B5,
-    0x1F6B6, 0x1F926, 0x1F937, 0x1F938, 0x1F93C, 0x1F93D, 0x1F93E, 0x1F9B8, 0x1F9B9, 0x1F9CD, 0x1F9CE,
-    0x1F9CF, 0x1F9D6, 0x1F9D7, 0x1F9D8, 0x1F9D9, 0x1F9DA, 0x1F9DB, 0x1F9DC, 0x1F9DD, 0x1F9DE, 0x1F9DF,
-    0x1F3C3, 0x1F3C4, 0x1F3CA, 0x1F3CB, 0x1F3CC, 0x1F575, 0x1F46F];
-  const zwjSeconds = [
-    '\u2640\uFE0F', '\u2642\uFE0F', '\u2695\uFE0F', '\u2696\uFE0F', '\u2708\uFE0F',
-    '\u{1F33E}', '\u{1F373}', '\u{1F37C}', '\u{1F384}', '\u{1F393}', '\u{1F3A4}', '\u{1F3A8}',
-    '\u{1F3EB}', '\u{1F3ED}', '\u{1F4BB}', '\u{1F4BC}', '\u{1F527}', '\u{1F52C}', '\u{1F680}',
-    '\u{1F692}', '\u{1F9AF}', '\u{1F9B0}', '\u{1F9B1}', '\u{1F9B2}', '\u{1F9B3}', '\u{1F9BC}', '\u{1F9BD}',
-    '\u27A1\uFE0F'
-  ];
-  const mods = ['', ...eModCps.map(c => String.fromCodePoint(c))];
-  for (const b of zwjBases) {
-    const bs = String.fromCodePoint(b);
-    for (const m of mods) {
-      for (const sec of zwjSeconds) {
-        const s = bs + m + ZWJ + sec;
-        if (zwjRe.test(s)) zwjStrings.add(s);
-        const s2 = bs + FE0F + ZWJ + sec;
-        if (m === '' && zwjRe.test(s2)) zwjStrings.add(s2);
-      }
-    }
-  }
-
-  const zwjArr = Array.from(zwjStrings).sort();
   const rgiSingleRanges = basicSingleRanges;
   const rgiMultiStrings = Array.from(new Set([
     ...basicMultiStrings, ...keycapStrings, ...modSeqStrings, ...flagStrings, ...tagStrings, ...zwjArr
   ])).sort();
+
+  // Verify every single RGI_Emoji multi-string against V8
+  const rgiRe = /^\p{RGI_Emoji}$/v;
+  for (const s of rgiMultiStrings) {
+    if (!rgiRe.test(s)) throw new Error(`V8 rejected RGI_Emoji: ${[...s].map(c => c.codePointAt(0).toString(16)).join(' ')}`);
+  }
 
   return [
     { canon: 'Basic_Emoji', ranges: basicSingleRanges, strings: basicMultiStrings },
@@ -554,7 +511,7 @@ function collectVStringProperties() {
   ];
 }
 
-const vStringProps = collectVStringProperties();
+const vStringProps = await collectVStringProperties();
 for (const vp of vStringProps) {
   console.log(`  v-string prop ${vp.canon}: ${vp.ranges.length} single-cp ranges, ${vp.strings.length} multi-char strings`);
 }

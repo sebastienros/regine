@@ -1,0 +1,81 @@
+name: ECMA-262 Compliance
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+      - 'readme.md'
+
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+      - 'readme.md'
+
+  schedule:
+    - cron: '0 4 * * 1'
+
+  workflow_dispatch:
+
+jobs:
+  compliance:
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      NUGET_PACKAGES: /mnt/nuget/packages
+      NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
+      NUGET_SCRATCH: ${{ github.workspace }}/.nuget/scratch
+      NUGET_PLUGINS_CACHE_PATH: ${{ github.workspace }}/.nuget/plugins
+      REGINE_TEST_DATA: ${{ github.workspace }}/ecma262-regex-test-data/data
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        persist-credentials: false
+
+    - name: Checkout corvus-dotnet/ecma262-regex-test-data (Unicode 17.0)
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        repository: corvus-dotnet/ecma262-regex-test-data
+        ref: e3041c18c5f5ce40c18af25023085c60befa16d8
+        path: ecma262-regex-test-data
+        persist-credentials: false
+
+    - name: Prepare Linux NuGet package directory
+      shell: bash
+      run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$NUGET_PACKAGES"
+
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+        global-json-file: global.json
+
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: '26'
+
+    - name: Restore & Build (Release)
+      run: |
+        dotnet restore -p:Configuration=Release -p:ContinuousIntegrationBuild=True
+        dotnet build tests/Regine.Tests/Regine.Tests.csproj --configuration Release --no-restore -p:ContinuousIntegrationBuild=True
+
+    - name: Run full 19-suite ECMA-262 dataset, V8 parity & stack-depth probes (net11.0)
+      run: |
+        dotnet test --project tests/Regine.Tests/Regine.Tests.csproj --configuration Release --no-build --framework net11.0
+
+    - name: Run non-AVX2 SIMD fallback verification (net10.0, DOTNET_EnableAVX2=0)
+      env:
+        DOTNET_EnableAVX2: 0
+      run: |
+        tests/Regine.Tests/bin/Release/net10.0/Regine.Tests -class Regine.Tests.StackDepthTests -noColor -noLogo
+        tests/Regine.Tests/bin/Release/net10.0/Regine.Tests -class Regine.Tests.RegExpApiAndEngineTests -noColor -noLogo
+        tests/Regine.Tests/bin/Release/net10.0/Regine.Tests -method Regine.Tests.Ecma262DatasetTests.Test262ExecCallsMatchEcma262 -noColor -noLogo

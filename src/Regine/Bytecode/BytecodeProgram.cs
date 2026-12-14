@@ -55,6 +55,7 @@ public enum OpCode : int
     JumpIfLoopRegLt = 55,         // [loopRegIdx, limit, targetIp]
     JumpIfLoopRegGe = 56,         // [loopRegIdx, limit, targetIp]
     FailIfPosEqualsLoopReg = 57,  // [loopRegIdx]
+    CheckEmptyLoop = 58,          // [iterRegIdx, min, emptyPosRegIdx] (fail if loopRegs[iterReg] >= min && pos == loopRegs[emptyPosReg])
 
     // Backreferences (Forward & Backward)
     MatchBackRef = 60,            // [backRefIdx, direction: 1 or -1]

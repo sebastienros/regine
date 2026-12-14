@@ -134,8 +134,14 @@ public sealed class BytecodeCompiler
         return idx;
     }
 
-    private void EmitNode(RegExpNode node, bool forward, RegExpNode? nextNode = null)
+    private void EmitNode(RegExpNode node, bool forward, RegExpNode? nextNode = null, bool requirePosZero = false)
     {
+        if (forward && requirePosZero && node.MinLength > 0)
+        {
+            Emit(OpCode.Fail);
+            return;
+        }
+
         switch (node.Kind)
         {
             case RegExpNodeKind.Empty:
@@ -169,22 +175,36 @@ public sealed class BytecodeCompiler
                     var seq = (SequenceNode)node;
                     if (forward)
                     {
+                        int lastStartAnchor = -1;
+                        if (!requirePosZero)
+                        {
+                            for (int i = seq.Items.Length - 1; i >= 0; i--)
+                            {
+                                if (seq.Items[i] is AssertionNode { AssertionKind: AssertionKind.StartOfInput })
+                                {
+                                    lastStartAnchor = i;
+                                    break;
+                                }
+                            }
+                        }
+
                         for (int i = 0; i < seq.Items.Length; i++)
                         {
                             RegExpNode? next = i + 1 < seq.Items.Length ? seq.Items[i + 1] : nextNode;
-                            EmitNode(seq.Items[i], forward: true, next);
+                            bool itemReqZero = requirePosZero || i < lastStartAnchor;
+                            EmitNode(seq.Items[i], forward: true, next, itemReqZero);
                         }
                     }
                     else
                     {
                         for (int i = seq.Items.Length - 1; i >= 0; i--)
-                            EmitNode(seq.Items[i], forward: false, nextNode: null);
+                            EmitNode(seq.Items[i], forward: false, nextNode: null, requirePosZero: false);
                     }
                     break;
                 }
 
             case RegExpNodeKind.Alternative:
-                EmitAlternative((AlternativeNode)node, forward, nextNode);
+                EmitAlternative((AlternativeNode)node, forward, nextNode, requirePosZero);
                 break;
 
             case RegExpNodeKind.Capture:
@@ -195,20 +215,20 @@ public sealed class BytecodeCompiler
                     if (forward)
                     {
                         Emit(OpCode.SetCaptureRegister, startReg);
-                        EmitNode(cap.Body, forward: true, nextNode);
+                        EmitNode(cap.Body, forward: true, nextNode, requirePosZero);
                         Emit(OpCode.SetCaptureRegister, endReg);
                     }
                     else
                     {
                         Emit(OpCode.SetCaptureRegister, endReg);
-                        EmitNode(cap.Body, forward: false, nextNode: null);
+                        EmitNode(cap.Body, forward: false, nextNode: null, requirePosZero: false);
                         Emit(OpCode.SetCaptureRegister, startReg);
                     }
                     break;
                 }
 
             case RegExpNodeKind.Quantifier:
-                EmitQuantifier((QuantifierNode)node, forward, nextNode);
+                EmitQuantifier((QuantifierNode)node, forward, nextNode, requirePosZero);
                 break;
 
             case RegExpNodeKind.BackReference:
@@ -217,6 +237,7 @@ public sealed class BytecodeCompiler
                     int brIdx = _backRefs.Count;
                     _backRefs.Add(new BackRefInfo(br.CaptureIndices, br.IgnoreCase, br.UnicodeMode));
                     Emit(OpCode.MatchBackRef, brIdx, forward ? 1 : -1);
+                    if (forward && requirePosZero) Emit(OpCode.AssertStartOfInput);
                     break;
                 }
 
@@ -269,11 +290,11 @@ public sealed class BytecodeCompiler
         }
     }
 
-    private void EmitAlternative(AlternativeNode alt, bool forward, RegExpNode? nextNode)
+    private void EmitAlternative(AlternativeNode alt, bool forward, RegExpNode? nextNode, bool requirePosZero)
     {
         var branches = alt.Branches;
         if (branches.Length == 0) return;
-        if (branches.Length == 1) { EmitNode(branches[0], forward, nextNode); return; }
+        if (branches.Length == 1) { EmitNode(branches[0], forward, nextNode, requirePosZero); return; }
 
         int[] endJumps = new int[branches.Length - 1];
         for (int i = 0; i < branches.Length; i++)
@@ -285,7 +306,7 @@ public sealed class BytecodeCompiler
                 nextBranchPatch = ReservePatch();
             }
 
-            EmitNode(branches[i], forward, nextNode);
+            EmitNode(branches[i], forward, nextNode, requirePosZero);
 
             if (i < branches.Length - 1)
             {
@@ -300,8 +321,18 @@ public sealed class BytecodeCompiler
             Patch(endJumps[i], afterAlt);
     }
 
-    private void EmitQuantifier(QuantifierNode q, bool forward, RegExpNode? nextNode)
+    private void EmitQuantifier(QuantifierNode q, bool forward, RegExpNode? nextNode, bool requirePosZero)
     {
+        // If a non-multiline StartOfInput (^) unconditionally follows in this forward sequence,
+        // `pos` must remain 0 throughout `q`, so no optional iteration (>= q.Min) can ever pass the empty-check!
+        int effectiveMax = q.Max;
+        if (forward && requirePosZero)
+        {
+            Emit(OpCode.AssertStartOfInput);
+            if (q.Min == 0)
+                return;
+            effectiveMax = q.Min;
+        }
         // 0. Auto-atomic disjoint-alternation SIMD loop (e.g. JSON string `([^"\\]|\\.)*`!)
         if (forward && TryMatchDisjointAltLoop(q, nextNode, out var dCc0, out var dB1First, out var dB1Second, out int dCapIndex))
         {
@@ -450,7 +481,7 @@ public sealed class BytecodeCompiler
 
         // Unroll small fixed-count repetitions (e.g. IPv4 `(?:...\.){3}`, UUIDs, MAC addresses)
         // when body has no captures and fits within the cumulative unroll budget -> eliminates loop registers & BtUndoLoopReg pushes!
-        if (q.Min == q.Max && q.Min >= 1 && q.Min <= 4 && q.CaptureStart == 0 && _unrollBudget > 0)
+        if (q.Min == effectiveMax && q.Min >= 1 && q.Min <= 4 && q.CaptureStart == 0 && _unrollBudget > 0)
         {
             int bodyNodes = CountNodes(q.Body, 32);
             int expandedCost = bodyNodes * q.Min;
@@ -458,20 +489,22 @@ public sealed class BytecodeCompiler
             {
                 _unrollBudget -= expandedCost;
                 for (int i = 0; i < q.Min; i++)
-                    EmitNode(q.Body, forward, i == q.Min - 1 ? nextNode : null);
+                    EmitNode(q.Body, forward, i == q.Min - 1 ? nextNode : null, requirePosZero);
                 return;
             }
         }
 
-        // General loop (exact ECMA-262 RepeatMatcher semantics!)
-        int iterReg = _loopRegCount++;
-        bool checkEmpty = q.Body.CanMatchEmpty;
+        // General loop (exact ECMA-262 RepeatMatcher semantics, single emitted body to avoid 2^depth code explosion!)
+        bool needIterReg = q.Min > 0 || effectiveMax != int.MaxValue;
+        int iterReg = needIterReg ? _loopRegCount++ : -1;
+        bool checkEmpty = q.Body.CanMatchEmpty && effectiveMax > q.Min;
         int emptyPosReg = checkEmpty ? _loopRegCount++ : -1;
 
-        Emit(OpCode.SetLoopReg, iterReg, 0);
+        if (needIterReg)
+            Emit(OpCode.SetLoopReg, iterReg, 0);
         int loopStart = _code.Count;
 
-        // Mandatory iterations (iter < min): no empty check, no skip backtrack!
+        // Mandatory iterations (iter < min): jump directly to body (no max-check, no skip backtrack!)
         int mandatoryBodyPatch = -1;
         if (q.Min > 0)
         {
@@ -481,66 +514,53 @@ public sealed class BytecodeCompiler
 
         // Now iter >= min: check upper bound max
         int doneMaxPatch = -1;
-        if (q.Max != int.MaxValue)
+        if (effectiveMax != int.MaxValue)
         {
-            Emit(OpCode.JumpIfLoopRegGe, iterReg, q.Max);
+            Emit(OpCode.JumpIfLoopRegGe, iterReg, effectiveMax);
             doneMaxPatch = ReservePatch();
         }
 
-        if (q.QuantifierType != QuantifierType.NonGreedy)
+        // Optional iteration (min <= iter < max)
+        int loopSkipPatch = -1;
+        if (effectiveMax > q.Min)
         {
-            // Greedy optional iteration: push skip backtrack, run body, fail if empty!
-            Emit(OpCode.PushBacktrack);
-            int skipPatch = ReservePatch();
-            if (checkEmpty) Emit(OpCode.SetLoopRegToPos, emptyPosReg);
-            if (q.CaptureStart > 0) Emit(OpCode.ResetCaptureRange, q.CaptureStart, q.CaptureEnd);
-            EmitNode(q.Body, forward);
-            if (checkEmpty) Emit(OpCode.FailIfPosEqualsLoopReg, emptyPosReg);
-            Emit(OpCode.IncLoopReg, iterReg);
-            Emit(OpCode.Jump, loopStart);
-
-            if (mandatoryBodyPatch >= 0)
+            if (q.QuantifierType != QuantifierType.NonGreedy)
             {
-                Patch(mandatoryBodyPatch, _code.Count);
-                if (q.CaptureStart > 0) Emit(OpCode.ResetCaptureRange, q.CaptureStart, q.CaptureEnd);
-                EmitNode(q.Body, forward);
-                Emit(OpCode.IncLoopReg, iterReg);
-                Emit(OpCode.Jump, loopStart);
+                // Greedy optional iteration: push skip backtrack, fall through to body
+                Emit(OpCode.PushBacktrack);
+                loopSkipPatch = ReservePatch();
             }
-
-            int afterLoop = _code.Count;
-            Patch(skipPatch, afterLoop);
-            if (doneMaxPatch >= 0) Patch(doneMaxPatch, afterLoop);
+            else
+            {
+                // Lazy optional iteration: push tryBody backtrack, jump directly to afterLoop
+                Emit(OpCode.PushBacktrack);
+                int tryBodyPatch = ReservePatch();
+                Emit(OpCode.Jump);
+                loopSkipPatch = ReservePatch();
+                Patch(tryBodyPatch, _code.Count);
+            }
         }
-        else
+
+        if (mandatoryBodyPatch >= 0)
+            Patch(mandatoryBodyPatch, _code.Count);
+
+        if (checkEmpty) Emit(OpCode.SetLoopRegToPos, emptyPosReg);
+        if (q.CaptureStart > 0) Emit(OpCode.ResetCaptureRange, q.CaptureStart, q.CaptureEnd);
+        EmitNode(q.Body, forward, nextNode: null, requirePosZero);
+        if (checkEmpty)
         {
-            // Lazy optional iteration: push tryBody backtrack, jump directly to afterLoop!
-            Emit(OpCode.PushBacktrack);
-            int tryBodyPatch = ReservePatch();
-            Emit(OpCode.Jump);
-            int skipToAfterPatch = ReservePatch();
-
-            Patch(tryBodyPatch, _code.Count);
-            if (checkEmpty) Emit(OpCode.SetLoopRegToPos, emptyPosReg);
-            if (q.CaptureStart > 0) Emit(OpCode.ResetCaptureRange, q.CaptureStart, q.CaptureEnd);
-            EmitNode(q.Body, forward);
-            if (checkEmpty) Emit(OpCode.FailIfPosEqualsLoopReg, emptyPosReg);
-            Emit(OpCode.IncLoopReg, iterReg);
-            Emit(OpCode.Jump, loopStart);
-
-            if (mandatoryBodyPatch >= 0)
-            {
-                Patch(mandatoryBodyPatch, _code.Count);
-                if (q.CaptureStart > 0) Emit(OpCode.ResetCaptureRange, q.CaptureStart, q.CaptureEnd);
-                EmitNode(q.Body, forward);
-                Emit(OpCode.IncLoopReg, iterReg);
-                Emit(OpCode.Jump, loopStart);
-            }
-
-            int afterLoop = _code.Count;
-            Patch(skipToAfterPatch, afterLoop);
-            if (doneMaxPatch >= 0) Patch(doneMaxPatch, afterLoop);
+            if (q.Min == 0)
+                Emit(OpCode.FailIfPosEqualsLoopReg, emptyPosReg);
+            else
+                Emit(OpCode.CheckEmptyLoop, iterReg, q.Min, emptyPosReg);
         }
+        if (needIterReg)
+            Emit(OpCode.IncLoopReg, iterReg);
+        Emit(OpCode.Jump, loopStart);
+
+        int afterLoop = _code.Count;
+        if (loopSkipPatch >= 0) Patch(loopSkipPatch, afterLoop);
+        if (doneMaxPatch >= 0) Patch(doneMaxPatch, afterLoop);
     }
 
     private void EmitLookaround(LookaroundNode la)

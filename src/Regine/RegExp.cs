@@ -184,6 +184,14 @@ internal sealed class CompiledRegExpCore
         long deadlineTicks = 0,
         TimeSpan matchTimeout = default)
     {
+        // ECMA-262 / V8 (tc39/ecma262#128, #2511): In Unicode mode (/u or /v), if startIndex points
+        // to the trailing low surrogate of a surrogate pair, snap back to the start of that code point.
+        if (startIndex > 0 && startIndex < text.Length && Flags.IsUnicodeMode()
+            && char.IsLowSurrogate(text[startIndex]) && char.IsHighSurrogate(text[startIndex - 1]))
+        {
+            startIndex--;
+        }
+
         // Engine 1: Zero-compile specialized SIMD fast paths (instant first run & peak repeated speed!)
         if (Specialized is not null)
         {
@@ -257,6 +265,12 @@ internal sealed class CompiledRegExpCore
         long deadlineTicks = 0,
         TimeSpan matchTimeout = default)
     {
+        if (startIndex > 0 && startIndex < text.Length && Flags.IsUnicodeMode()
+            && char.IsLowSurrogate(text[startIndex]) && char.IsHighSurrogate(text[startIndex - 1]))
+        {
+            startIndex--;
+        }
+
         if (Specialized is not null)
         {
             if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
@@ -543,7 +557,14 @@ public sealed class RegExp
     public bool IsMatch(ReadOnlySpan<char> input, int startIndex = 0)
     {
         if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+        {
+            if (startIndex > 0 && startIndex < input.Length && _core.Flags.IsUnicodeMode()
+                && char.IsLowSurrogate(input[startIndex]) && char.IsHighSurrogate(input[startIndex - 1]))
+            {
+                startIndex--;
+            }
             return _specialized.IsMatchFast(input, startIndex, _sticky);
+        }
         return _core.IsMatchFast(input, startIndex, _sticky, ComputeDeadlineTicks(), _matchTimeout);
     }
 
@@ -555,6 +576,11 @@ public sealed class RegExp
     {
         if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
         {
+            if (startIndex > 0 && startIndex < input.Length && _core.Flags.IsUnicodeMode()
+                && char.IsLowSurrogate(input[startIndex]) && char.IsHighSurrogate(input[startIndex - 1]))
+            {
+                startIndex--;
+            }
             if (_specialized.TryFindMatch(input, startIndex, _sticky, out int s, out int e))
             {
                 match = new RegExpMatchSpan(s, e - s);
@@ -942,6 +968,8 @@ public sealed class RegExp
 
             int s = regs[0];
             int e = regs[1];
+            if (s == len)
+                break; // ECMA-262 22.2.7.2: @@split stops once q == size (never splits at end of input)
             if (e == p)
             {
                 q = CompiledRegExpCore.AdvanceStringIndex(input.AsSpan(), q, unicodeMode);

@@ -32,7 +32,8 @@ public static class RegExpAnalyzer
 {
     public static AnalyzedRegExp Analyze(ParsedRegExp parsed)
     {
-        RegExpNode root = OptimizeNode(parsed.Root);
+        List<int>? enclosingCaptures = parsed.CaptureCount > 0 ? new List<int>(4) : null;
+        RegExpNode root = OptimizeNode(parsed.Root, enclosingCaptures);
 
         bool hasCaptures = parsed.CaptureCount > 0;
         bool hasBackrefs = false;
@@ -40,8 +41,26 @@ public static class RegExpAnalyzer
         bool hasLookbehind = false;
         bool hasLoneSurrogate = false;
         bool hasAstral = false;
+        bool hasUnicodeIgnoreCase = false;
 
-        ComputeMetadata(root, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+        ComputeMetadata(root, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
+
+        // Collapse zero-width quantifiers (e.g. `((?=x)|()|){4,5}?` -> `((?=x)|()|)`, `(()){0,5}` -> empty)
+        // in one bottom-up pass to eliminate pathological zero-width backtracking explosions!
+        bool simplified = false;
+        root = SimplifyZeroWidthLoops(root, out _, ref simplified);
+        if (simplified)
+        {
+            enclosingCaptures?.Clear();
+            root = OptimizeNode(root, enclosingCaptures);
+            hasBackrefs = false;
+            hasLookaround = false;
+            hasLookbehind = false;
+            hasLoneSurrogate = false;
+            hasAstral = false;
+            hasUnicodeIgnoreCase = false;
+            ComputeMetadata(root, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
+        }
 
         // Auto-atomicity (possessive promotion): huge win over naive backtracking!
         ApplyAutoAtomicity(root, followSet: null, followAllowsEndOfInput: true, atEndOfMatch: true);
@@ -53,7 +72,7 @@ public static class RegExpAnalyzer
         // Linear DFA/NFA engine eligibility: no backrefs, no lookarounds, BMP non-surrogate only (safe for BOTH non-u and /u!)
         bool unicodeMode = parsed.Flags.IsUnicodeMode();
         bool isLinearEligible = !hasBackrefs && !hasLookaround && !hasLoneSurrogate && !hasAstral
-            && !(unicodeMode && (parsed.Flags & RegExpFlags.IgnoreCase) != 0);
+            && !hasUnicodeIgnoreCase && !(unicodeMode && (parsed.Flags & RegExpFlags.IgnoreCase) != 0);
 
         // Detect potentially catastrophic backtracking shapes (star-height >= 2 or ambiguous repeated alternation like (a|aa)+)
         bool hasAmbiguousNestedQuantifier = isLinearEligible && DetectAmbiguousNestedQuantifier(root, insideUnboundedLoop: false);
@@ -211,15 +230,25 @@ public static class RegExpAnalyzer
 
     // ---- Pass 1: Tree Simplification, Coalescing & Prefix Factoring ----
 
-    private static RegExpNode OptimizeNode(RegExpNode node)
+    private static RegExpNode OptimizeNode(RegExpNode node, List<int>? enclosingCaptures = null)
     {
         switch (node.Kind)
         {
             case RegExpNodeKind.Empty:
             case RegExpNodeKind.Atom:
             case RegExpNodeKind.Assertion:
-            case RegExpNodeKind.BackReference:
                 return node;
+
+            case RegExpNodeKind.BackReference:
+                {
+                    // ECMA-262: A single-target backreference `\k` inside its own enclosing capture group `k`
+                    // always reads `undefined` (every enclosing quantifier resets `k` before each iteration),
+                    // so it unconditionally matches the empty string!
+                    var br = (BackReferenceNode)node;
+                    if (br.CaptureIndices.Length == 1 && enclosingCaptures is not null && enclosingCaptures.Contains(br.CaptureIndices[0]))
+                        return EmptyNode.Instance;
+                    return node;
+                }
 
             case RegExpNodeKind.CharClass:
                 {
@@ -239,21 +268,23 @@ public static class RegExpAnalyzer
             case RegExpNodeKind.Capture:
                 {
                     var cap = (CaptureNode)node;
-                    cap.Body = OptimizeNode(cap.Body);
+                    enclosingCaptures?.Add(cap.Index);
+                    cap.Body = OptimizeNode(cap.Body, enclosingCaptures);
+                    if (enclosingCaptures is not null) enclosingCaptures.RemoveAt(enclosingCaptures.Count - 1);
                     return cap;
                 }
 
             case RegExpNodeKind.Lookaround:
                 {
                     var la = (LookaroundNode)node;
-                    la.Body = OptimizeNode(la.Body);
+                    la.Body = OptimizeNode(la.Body, enclosingCaptures);
                     return la;
                 }
 
             case RegExpNodeKind.Quantifier:
                 {
                     var q = (QuantifierNode)node;
-                    q.Body = OptimizeNode(q.Body);
+                    q.Body = OptimizeNode(q.Body, enclosingCaptures);
                     if (q.Min == 1 && q.Max == 1) return q.Body;
                     if (q.Min == 0 && q.Max == 0) return EmptyNode.Instance;
                     if (q.Body.Kind == RegExpNodeKind.Empty) return EmptyNode.Instance;
@@ -261,22 +292,22 @@ public static class RegExpAnalyzer
                 }
 
             case RegExpNodeKind.Sequence:
-                return OptimizeSequence((SequenceNode)node);
+                return OptimizeSequence((SequenceNode)node, enclosingCaptures);
 
             case RegExpNodeKind.Alternative:
-                return OptimizeAlternative((AlternativeNode)node);
+                return OptimizeAlternative((AlternativeNode)node, enclosingCaptures);
 
             default:
                 return node;
         }
     }
 
-    private static RegExpNode OptimizeSequence(SequenceNode seq)
+    private static RegExpNode OptimizeSequence(SequenceNode seq, List<int>? enclosingCaptures)
     {
         var flat = new List<RegExpNode>(seq.Items.Length);
         for (int i = 0; i < seq.Items.Length; i++)
         {
-            var opt = OptimizeNode(seq.Items[i]);
+            var opt = OptimizeNode(seq.Items[i], enclosingCaptures);
             AppendFlattened(flat, opt);
         }
 
@@ -317,18 +348,33 @@ public static class RegExpAnalyzer
         }
     }
 
-    private static RegExpNode OptimizeAlternative(AlternativeNode alt)
+    private static RegExpNode OptimizeAlternative(AlternativeNode alt, List<int>? enclosingCaptures)
     {
         var branches = new List<RegExpNode>(alt.Branches.Length);
+        bool seenEmpty = false;
         for (int i = 0; i < alt.Branches.Length; i++)
         {
-            var opt = OptimizeNode(alt.Branches[i]);
+            var opt = OptimizeNode(alt.Branches[i], enclosingCaptures);
             if (opt is AlternativeNode nested)
             {
-                branches.AddRange(nested.Branches);
+                for (int j = 0; j < nested.Branches.Length; j++)
+                {
+                    var b = nested.Branches[j];
+                    if (b.Kind == RegExpNodeKind.Empty)
+                    {
+                        if (seenEmpty) continue;
+                        seenEmpty = true;
+                    }
+                    branches.Add(b);
+                }
             }
             else
             {
+                if (opt.Kind == RegExpNodeKind.Empty)
+                {
+                    if (seenEmpty) continue;
+                    seenEmpty = true;
+                }
                 branches.Add(opt);
             }
         }
@@ -499,12 +545,18 @@ public static class RegExpAnalyzer
         ref bool hasLookaround,
         ref bool hasLookbehind,
         ref bool hasLoneSurrogate,
-        ref bool hasAstral)
+        ref bool hasAstral,
+        ref bool hasUnicodeIgnoreCase)
     {
         switch (node.Kind)
         {
             case RegExpNodeKind.Empty:
+                node.MinLength = 0;
+                node.MaxLength = 0;
+                return (0, 0);
+
             case RegExpNodeKind.Assertion:
+                if (((AssertionNode)node).UnicodeIgnoreCase) hasUnicodeIgnoreCase = true;
                 node.MinLength = 0;
                 node.MaxLength = 0;
                 return (0, 0);
@@ -515,6 +567,14 @@ public static class RegExpAnalyzer
                     node.MinLength = a.Text.Length;
                     node.MaxLength = a.Text.Length;
                     if (a.HasLoneSurrogate) hasLoneSurrogate = true;
+                    if (a.IgnoreCase && a.UnicodeMode) hasUnicodeIgnoreCase = true;
+                    if (a.UnicodeMode)
+                    {
+                        for (int i = 0; i < a.Text.Length; i++)
+                        {
+                            if (char.IsSurrogate(a.Text[i])) { hasAstral = true; break; }
+                        }
+                    }
                     return (0, 0);
                 }
 
@@ -535,7 +595,7 @@ public static class RegExpAnalyzer
             case RegExpNodeKind.Capture:
                 {
                     var c = (CaptureNode)node;
-                    var (cMin, cMax) = ComputeMetadata(c.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+                    var (cMin, cMax) = ComputeMetadata(c.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
                     node.MinLength = c.Body.MinLength;
                     node.MaxLength = c.Body.MaxLength;
                     int lo = cMin == 0 ? c.Index : Math.Min(c.Index, cMin);
@@ -548,7 +608,7 @@ public static class RegExpAnalyzer
                     var la = (LookaroundNode)node;
                     hasLookaround = true;
                     if (la.IsLookbehind) hasLookbehind = true;
-                    var (cMin, cMax) = ComputeMetadata(la.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+                    var (cMin, cMax) = ComputeMetadata(la.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
                     la.CaptureStart = cMin;
                     la.CaptureEnd = cMax;
                     node.MinLength = 0;
@@ -559,7 +619,7 @@ public static class RegExpAnalyzer
             case RegExpNodeKind.Quantifier:
                 {
                     var q = (QuantifierNode)node;
-                    var (cMin, cMax) = ComputeMetadata(q.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+                    var (cMin, cMax) = ComputeMetadata(q.Body, ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
                     q.CaptureStart = cMin;
                     q.CaptureEnd = cMax;
                     long minL = (long)q.Min * q.Body.MinLength;
@@ -579,7 +639,7 @@ public static class RegExpAnalyzer
                     int lo = 0, hi = 0;
                     for (int i = 0; i < s.Items.Length; i++)
                     {
-                        var (cMin, cMax) = ComputeMetadata(s.Items[i], ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+                        var (cMin, cMax) = ComputeMetadata(s.Items[i], ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
                         MergeCapRange(ref lo, ref hi, cMin, cMax);
                         minL += s.Items[i].MinLength;
                         if (maxL == int.MaxValue || s.Items[i].MaxLength == int.MaxValue) maxL = int.MaxValue;
@@ -598,7 +658,7 @@ public static class RegExpAnalyzer
                     int lo = 0, hi = 0;
                     for (int i = 0; i < alt.Branches.Length; i++)
                     {
-                        var (cMin, cMax) = ComputeMetadata(alt.Branches[i], ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral);
+                        var (cMin, cMax) = ComputeMetadata(alt.Branches[i], ref hasBackrefs, ref hasLookaround, ref hasLookbehind, ref hasLoneSurrogate, ref hasAstral, ref hasUnicodeIgnoreCase);
                         MergeCapRange(ref lo, ref hi, cMin, cMax);
                         if (alt.Branches[i].MinLength < minL) minL = alt.Branches[i].MinLength;
                         if (alt.Branches[i].MaxLength > maxL) maxL = alt.Branches[i].MaxLength;
@@ -618,6 +678,93 @@ public static class RegExpAnalyzer
         if (cMin == 0) return;
         lo = lo == 0 ? cMin : Math.Min(lo, cMin);
         hi = hi == 0 ? cMax : Math.Max(hi, cMax);
+    }
+
+    private static RegExpNode SimplifyZeroWidthLoops(RegExpNode node, out bool maxLenZero, ref bool changed)
+    {
+        switch (node.Kind)
+        {
+            case RegExpNodeKind.Empty:
+            case RegExpNodeKind.Assertion:
+                maxLenZero = true;
+                return node;
+
+            case RegExpNodeKind.Atom:
+                maxLenZero = ((AtomNode)node).Text.Length == 0;
+                return node;
+
+            case RegExpNodeKind.CharClass:
+                maxLenZero = ((CharClassNode)node).IsEmpty;
+                return node;
+
+            case RegExpNodeKind.BackReference:
+                maxLenZero = false;
+                return node;
+
+            case RegExpNodeKind.Capture:
+                {
+                    var cap = (CaptureNode)node;
+                    cap.Body = SimplifyZeroWidthLoops(cap.Body, out maxLenZero, ref changed);
+                    return cap;
+                }
+
+            case RegExpNodeKind.Lookaround:
+                {
+                    var la = (LookaroundNode)node;
+                    la.Body = SimplifyZeroWidthLoops(la.Body, out _, ref changed);
+                    maxLenZero = true;
+                    return la;
+                }
+
+            case RegExpNodeKind.Sequence:
+                {
+                    var seq = (SequenceNode)node;
+                    bool allZero = true;
+                    for (int i = 0; i < seq.Items.Length; i++)
+                    {
+                        seq.Items[i] = SimplifyZeroWidthLoops(seq.Items[i], out bool itemZero, ref changed);
+                        if (!itemZero) allZero = false;
+                    }
+                    maxLenZero = allZero;
+                    return seq;
+                }
+
+            case RegExpNodeKind.Alternative:
+                {
+                    var alt = (AlternativeNode)node;
+                    bool allZero = true;
+                    for (int i = 0; i < alt.Branches.Length; i++)
+                    {
+                        alt.Branches[i] = SimplifyZeroWidthLoops(alt.Branches[i], out bool bZero, ref changed);
+                        if (!bZero) allZero = false;
+                    }
+                    maxLenZero = allZero;
+                    return alt;
+                }
+
+            case RegExpNodeKind.Quantifier:
+                {
+                    var q = (QuantifierNode)node;
+                    q.Body = SimplifyZeroWidthLoops(q.Body, out bool bodyZero, ref changed);
+                    if (bodyZero)
+                    {
+                        // Body can never advance position (`MaxLength == 0`).
+                        // Per ECMA-262 RepeatMatcher:
+                        // - If min == 0, every iteration >= 1 fails the empty-match check -> always matches 0 times (Empty)!
+                        // - If min >= 1, every mandatory iteration starts at identical (pos, reset captures), and every optional
+                        //   iteration fails the empty-match check -> collapses identically to running Body once!
+                        changed = true;
+                        maxLenZero = true;
+                        return q.Min == 0 ? EmptyNode.Instance : q.Body;
+                    }
+                    maxLenZero = false;
+                    return q;
+                }
+
+            default:
+                maxLenZero = false;
+                return node;
+        }
     }
 
     // ---- Pass 3: Auto-Atomicity (Possessive Promotion) ----

@@ -25,6 +25,8 @@ public ref struct RegExpParser
     private List<string?>? _captureNamesByIndex;
     private List<BackReferenceNode>? _unresolvedNamedBackRefs;
     private HashSet<string>? _activeScopeNames;
+    private int _nestingDepth;
+    private const int MaxNestingDepth = 256;
 
     private bool IsUnicode => (_flags & RegExpFlags.Unicode) != 0;
     private bool IsUnicodeSets => (_flags & RegExpFlags.UnicodeSets) != 0;
@@ -47,6 +49,7 @@ public ref struct RegExpParser
         _captureNamesByIndex = null;
         _unresolvedNamedBackRefs = null;
         _activeScopeNames = null;
+        _nestingDepth = 0;
     }
 
     public static ParsedRegExp Parse(ReadOnlySpan<char> pattern, RegExpFlags flags)
@@ -106,48 +109,57 @@ public ref struct RegExpParser
 
     private RegExpNode ParseDisjunction(bool isRoot)
     {
-        // Fast check: no alternative tracking needed if no named captures encountered yet,
-        // so we copy _activeScopeNames lazily only when branches actually exist.
-        HashSet<string>? parentActive = _activeScopeNames;
-        HashSet<string>? unionAfterDisjunction = null;
-
-        RegExpNode first = ParseAlternative(isRoot);
-
-        if (_pos >= _pattern.Length || _pattern[_pos] != '|')
+        if (++_nestingDepth > MaxNestingDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            throw new RegExpSyntaxException("Maximum regular expression nesting depth exceeded.", _pos);
+        try
         {
-            return first;
-        }
-
-        // Save first branch's newly introduced names and restore parentActive for subsequent branches
-        if (_activeScopeNames is not null && !ReferenceEquals(_activeScopeNames, parentActive))
-        {
-            unionAfterDisjunction = new HashSet<string>(_activeScopeNames, StringComparer.Ordinal);
-        }
-        else if (parentActive is not null)
-        {
-            unionAfterDisjunction = new HashSet<string>(parentActive, StringComparer.Ordinal);
-        }
-
-        var branches = new List<RegExpNode>(4) { first };
-
-        while (_pos < _pattern.Length && _pattern[_pos] == '|')
-        {
-            _pos++; // consume '|'
-            _activeScopeNames = parentActive is not null
-                ? new HashSet<string>(parentActive, StringComparer.Ordinal)
+            // Copy parentActive before parsing branch 1 so branch 1 mutations cannot pollute sibling branches!
+            HashSet<string>? parentActive = _activeScopeNames is not null
+                ? new HashSet<string>(_activeScopeNames, StringComparer.Ordinal)
                 : null;
+            HashSet<string>? unionAfterDisjunction = null;
 
-            branches.Add(ParseAlternative(isRoot));
+            RegExpNode first = ParseAlternative(isRoot);
+
+            if (_pos >= _pattern.Length || _pattern[_pos] != '|')
+            {
+                return first;
+            }
 
             if (_activeScopeNames is not null)
             {
-                unionAfterDisjunction ??= new HashSet<string>(StringComparer.Ordinal);
-                unionAfterDisjunction.UnionWith(_activeScopeNames);
+                unionAfterDisjunction = new HashSet<string>(_activeScopeNames, StringComparer.Ordinal);
             }
-        }
+            else if (parentActive is not null)
+            {
+                unionAfterDisjunction = new HashSet<string>(parentActive, StringComparer.Ordinal);
+            }
 
-        _activeScopeNames = unionAfterDisjunction;
-        return new AlternativeNode(branches.ToArray());
+            var branches = new List<RegExpNode>(4) { first };
+
+            while (_pos < _pattern.Length && _pattern[_pos] == '|')
+            {
+                _pos++; // consume '|'
+                _activeScopeNames = parentActive is not null
+                    ? new HashSet<string>(parentActive, StringComparer.Ordinal)
+                    : null;
+
+                branches.Add(ParseAlternative(isRoot));
+
+                if (_activeScopeNames is not null)
+                {
+                    unionAfterDisjunction ??= new HashSet<string>(StringComparer.Ordinal);
+                    unionAfterDisjunction.UnionWith(_activeScopeNames);
+                }
+            }
+
+            _activeScopeNames = unionAfterDisjunction;
+            return new AlternativeNode(branches.ToArray());
+        }
+        finally
+        {
+            _nestingDepth--;
+        }
     }
 
     private RegExpNode ParseAlternative(bool isRoot)
@@ -1267,6 +1279,7 @@ public ref struct RegExpParser
     {
         public CodePointRange[] Ranges;
         public HashSet<string>? MultiStrings; // strings of length != 1 code point (i.e. empty "" or 2+ code points)
+        public bool MayContainStrings; // ECMA-262 22.2.1.1 Static Semantics: MayContainStrings
     }
 
     private RegExpNode ParseUnicodeSetCharClass()
@@ -1280,6 +1293,20 @@ public ref struct RegExpParser
     }
 
     private ClassSetValue ParseClassSetExpression()
+    {
+        if (++_nestingDepth > MaxNestingDepth || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            throw new RegExpSyntaxException("Maximum character class nesting depth exceeded.", _pos);
+        try
+        {
+            return ParseClassSetExpressionCore();
+        }
+        finally
+        {
+            _nestingDepth--;
+        }
+    }
+
+    private ClassSetValue ParseClassSetExpressionCore()
     {
         int startPos = _pos;
         ExpectChar('[');
@@ -1349,11 +1376,12 @@ public ref struct RegExpParser
 
         if (negated)
         {
-            if (acc.MultiStrings is { Count: > 0 })
+            if (acc.MayContainStrings || acc.MultiStrings is { Count: > 0 })
             {
                 throw new RegExpSyntaxException("Negated v-mode character class cannot contain strings.", startPos);
             }
             acc.Ranges = CodePointRangeOps.Complement(acc.Ranges, CodePointRangeOps.MaxUnicode);
+            acc.MayContainStrings = false;
         }
 
         return acc;
@@ -1558,7 +1586,12 @@ public ref struct RegExpParser
         if (IsIgnoreCase && ranges.Length > 0)
             ranges = UnicodeData.ExpandCaseFold(ranges, unicodeMode: true);
 
-        return new ClassSetValue { Ranges = ranges, MultiStrings = multiStrings };
+        return new ClassSetValue
+        {
+            Ranges = ranges,
+            MultiStrings = multiStrings,
+            MayContainStrings = multiStrings is { Count: > 0 }
+        };
     }
 
     private ClassSetValue ParseVModeUnicodeProperty(bool negated)
@@ -1601,7 +1634,7 @@ public ref struct RegExpParser
                     mStrings.Add(s);
                 }
             }
-            return new ClassSetValue { Ranges = sRanges, MultiStrings = mStrings };
+            return new ClassSetValue { Ranges = sRanges, MultiStrings = mStrings, MayContainStrings = true };
         }
 
         var r = ranges!;
@@ -1636,7 +1669,8 @@ public ref struct RegExpParser
         return new ClassSetValue
         {
             Ranges = CodePointRangeOps.Union(a.Ranges, b.Ranges),
-            MultiStrings = strs
+            MultiStrings = strs,
+            MayContainStrings = a.MayContainStrings || b.MayContainStrings
         };
     }
 
@@ -1652,7 +1686,8 @@ public ref struct RegExpParser
         return new ClassSetValue
         {
             Ranges = CodePointRangeOps.Intersect(a.Ranges, b.Ranges),
-            MultiStrings = strs
+            MultiStrings = strs,
+            MayContainStrings = a.MayContainStrings && b.MayContainStrings
         };
     }
 
@@ -1668,7 +1703,8 @@ public ref struct RegExpParser
         return new ClassSetValue
         {
             Ranges = CodePointRangeOps.Subtract(a.Ranges, b.Ranges),
-            MultiStrings = strs
+            MultiStrings = strs,
+            MayContainStrings = a.MayContainStrings
         };
     }
 

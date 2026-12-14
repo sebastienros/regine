@@ -570,6 +570,7 @@ public sealed class LinearEngine
         private readonly int _startStateAtZero;
         private readonly int _startStateUnanchored;
         private readonly int _deadState;
+        private readonly bool _acceptsEmptyInput;
         private const int TransAccept = -1;
         private const int TransDead = -2;
 
@@ -601,6 +602,23 @@ public sealed class LinearEngine
             var zeroSet = new ulong[_numWords];
             EpsilonClosure(zeroSet, 0, atStart: true, atEnd: false);
             _startStateAtZero = GetOrCreateState(zeroSet);
+
+            // Empty input (pos == 0 && len == 0) satisfies BOTH StartOfInput and EndOfInput simultaneously
+            // (e.g., `/$^/`, `/^(?:[^a]|$)+(^|.){1,}/`)!
+            var emptySet = new ulong[_numWords];
+            EpsilonClosure(emptySet, 0, atStart: true, atEnd: true);
+            bool acceptsEmpty = false;
+            for (int w = 0; w < _numWords && !acceptsEmpty; w++)
+            {
+                ulong bits = emptySet[w];
+                while (bits != 0)
+                {
+                    int b = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1;
+                    if (_nfa[(w << 6) + b].Op == NfaOp.Match) { acceptsEmpty = true; break; }
+                }
+            }
+            _acceptsEmptyInput = acceptsEmpty;
 
             if (isStartAnchored)
             {
@@ -732,8 +750,8 @@ public sealed class LinearEngine
             }
 
             int state = pos == 0 ? _startStateAtZero : _startStateUnanchored;
+            if (pos == len) return pos == 0 ? (_acceptsEmptyInput ? 1 : 0) : (_isAcceptAtEnd[state] ? 1 : 0);
             if (_isAccept[state]) return 1;
-            if (pos == len) return _isAcceptAtEnd[state] ? 1 : 0;
             if (state == _deadState) return 0;
 
             ref char textRef = ref MemoryMarshal.GetReference(text);

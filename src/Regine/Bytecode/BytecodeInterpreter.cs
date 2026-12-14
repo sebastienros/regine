@@ -1289,6 +1289,15 @@ public static class BytecodeInterpreter
                         continue;
                     }
 
+                case OpCode.CheckEmptyLoop:
+                    {
+                        int iterReg = Unsafe.Add(ref codeRef, ip++);
+                        int min = Unsafe.Add(ref codeRef, ip++);
+                        int emptyPosReg = Unsafe.Add(ref codeRef, ip++);
+                        if (loopRegs[iterReg] >= min && pos == loopRegs[emptyPosReg]) goto Backtrack;
+                        continue;
+                    }
+
                 case OpCode.MatchBackRef:
                     {
                         var br = backRefs[Unsafe.Add(ref codeRef, ip++)];
@@ -1332,28 +1341,13 @@ public static class BytecodeInterpreter
                         int bodyStartIp = Unsafe.Add(ref codeRef, ip++);
                         int afterIp = Unsafe.Add(ref codeRef, ip++);
 
-                        // Save outer capture values for [capStart..capEnd] so we can undo on negative match or outer backtrack
-                        int numCapRegs = capStart > 0 ? (capEnd - capStart + 1) * 2 : 0;
-                        Span<int> savedCaps = numCapRegs <= 32 ? stackalloc int[numCapRegs] : new int[numCapRegs];
-                        if (numCapRegs > 0)
-                        {
-                            capRegs.Slice(capStart * 2, numCapRegs).CopyTo(savedCaps);
-                        }
-
-                        // Save outer loopRegs if any nested loop exists inside lookaround
-                        Span<int> subLoopRegs = loopRegs.Length <= 64 ? stackalloc int[loopRegs.Length] : new int[loopRegs.Length];
-                        Span<int> subBtInitial = stackalloc int[128];
-                        int[]? subRentedBt = null;
-                        Span<int> subBt = subBtInitial;
-                        MatchStatus subStatus;
-                        try
-                        {
-                            subStatus = RunAtPosition(program, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, deadlineTicks, out _);
-                        }
-                        finally
-                        {
-                            if (subRentedBt is not null) ArrayPool<int>.Shared.Return(subRentedBt);
-                        }
+                        var subStatus = ExecuteLookaroundSubVm(
+                            program, ref textRef, textLen, pos, bodyStartIp,
+                            isPositive, capStart, capEnd,
+                            capRegs, loopRegs.Length,
+                            ref btStack, ref rentedBt, ref btTop,
+                            ref budget, deadlineTicks,
+                            out bool lookaroundSucceeded);
 
                         if (subStatus == MatchStatus.BacktrackLimitExceeded || subStatus == MatchStatus.TimedOut)
                         {
@@ -1361,47 +1355,12 @@ public static class BytecodeInterpreter
                             return subStatus;
                         }
 
-                        bool bodyMatched = subStatus == MatchStatus.Matched;
-                        if (isPositive)
+                        if (lookaroundSucceeded)
                         {
-                            if (bodyMatched)
-                            {
-                                // Keep captures from positive lookaround, but record undo entries in outer btStack!
-                                if (numCapRegs > 0 && btTop > 0)
-                                {
-                                    EnsureBtCapacity(ref btStack, ref rentedBt, btTop + numCapRegs * 3);
-                                    int baseReg = capStart * 2;
-                                    for (int i = 0; i < numCapRegs; i++)
-                                    {
-                                        if (capRegs[baseReg + i] != savedCaps[i])
-                                        {
-                                            btStack[btTop++] = baseReg + i;
-                                            btStack[btTop++] = savedCaps[i];
-                                            btStack[btTop++] = BtUndoCapture;
-                                        }
-                                    }
-                                }
-                                ip = afterIp;
-                                continue;
-                            }
-                            else
-                            {
-                                // Restore captures just in case
-                                if (numCapRegs > 0) savedCaps.CopyTo(capRegs.Slice(capStart * 2, numCapRegs));
-                                goto Backtrack;
-                            }
+                            ip = afterIp;
+                            continue;
                         }
-                        else
-                        {
-                            // Negative lookaround: ALWAYS restore captures (captures inside negative lookaround never persist!)
-                            if (numCapRegs > 0) savedCaps.CopyTo(capRegs.Slice(capStart * 2, numCapRegs));
-                            if (!bodyMatched)
-                            {
-                                ip = afterIp;
-                                continue;
-                            }
-                            goto Backtrack;
-                        }
+                        goto Backtrack;
                     }
             }
 
@@ -1635,6 +1594,85 @@ public static class BytecodeInterpreter
                 return false;
         }
         return di == dEnd;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static MatchStatus ExecuteLookaroundSubVm(
+        BytecodeProgram program,
+        ref char textRef,
+        int textLen,
+        int pos,
+        int bodyStartIp,
+        bool isPositive,
+        int capStart,
+        int capEnd,
+        Span<int> capRegs,
+        int loopRegCount,
+        ref Span<int> btStack,
+        ref int[]? rentedBt,
+        ref int btTop,
+        ref int budget,
+        long deadlineTicks,
+        out bool lookaroundSucceeded)
+    {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
+        lookaroundSucceeded = false;
+
+        int numCapRegs = capStart > 0 ? (capEnd - capStart + 1) * 2 : 0;
+        Span<int> savedCaps = numCapRegs == 0 ? default : (numCapRegs <= 32 ? stackalloc int[numCapRegs] : new int[numCapRegs]);
+        if (numCapRegs > 0)
+            capRegs.Slice(capStart * 2, numCapRegs).CopyTo(savedCaps);
+
+        Span<int> subLoopRegs = loopRegCount == 0 ? default : (loopRegCount <= 64 ? stackalloc int[loopRegCount] : new int[loopRegCount]);
+        Span<int> subBtInitial = stackalloc int[16];
+        int[]? subRentedBt = null;
+        Span<int> subBt = subBtInitial;
+        MatchStatus subStatus;
+        try
+        {
+            subStatus = RunAtPosition(program, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, deadlineTicks, out _);
+        }
+        finally
+        {
+            if (subRentedBt is not null) ArrayPool<int>.Shared.Return(subRentedBt);
+        }
+
+        if (subStatus == MatchStatus.BacktrackLimitExceeded || subStatus == MatchStatus.TimedOut)
+            return subStatus;
+
+        bool bodyMatched = subStatus == MatchStatus.Matched;
+        if (isPositive)
+        {
+            if (bodyMatched)
+            {
+                if (numCapRegs > 0 && btTop > 0)
+                {
+                    EnsureBtCapacity(ref btStack, ref rentedBt, btTop + numCapRegs * 3);
+                    int baseReg = capStart * 2;
+                    for (int i = 0; i < numCapRegs; i++)
+                    {
+                        if (capRegs[baseReg + i] != savedCaps[i])
+                        {
+                            btStack[btTop++] = baseReg + i;
+                            btStack[btTop++] = savedCaps[i];
+                            btStack[btTop++] = BtUndoCapture;
+                        }
+                    }
+                }
+                lookaroundSucceeded = true;
+            }
+            else if (numCapRegs > 0)
+            {
+                savedCaps.CopyTo(capRegs.Slice(capStart * 2, numCapRegs));
+            }
+        }
+        else
+        {
+            if (numCapRegs > 0)
+                savedCaps.CopyTo(capRegs.Slice(capStart * 2, numCapRegs));
+            lookaroundSucceeded = !bodyMatched;
+        }
+        return MatchStatus.Matched;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

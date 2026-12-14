@@ -43,6 +43,9 @@ coverage/
 # Benchmark results
 BenchmarkDotNet.Artifacts*/
 
+# External test data checkout (cloned by CI or locally for full compliance runs)
+ecma262-regex-test-data/
+
 # .NET / NuGet
 project.lock.json
 project.fragment.lock.json

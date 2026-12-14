@@ -864,7 +864,7 @@ public static class PrefilterAnalyzer
                         bestMulti = null;
                         bestMinBack = minUnits;
                         bestMaxBack = maxUnits;
-                        bestFixedCp = isExactCpCount ? fixedCps : 0;
+                        bestFixedCp = unicodeMode && isExactCpCount ? fixedCps : 0;
                         bestTrailing = TryExtractTrailingBmpCharClass(seq, i + 1);
                     }
                 }
