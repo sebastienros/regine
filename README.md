@@ -63,13 +63,30 @@ Geometric mean latency across equivalent ECMAScript `RegExp` operations (`exec`/
 
 | Scenario | V8 14.6 | Regine | Delta |
 |---|---:|---:|---:|
-| **Single-time usage (no-cache, cold run)** (`new RegExp` + `Exec`, 52 KB) | 74.43 µs | 17.50 µs | **4.25x** |
-| **Cached construction + match** (`new RegExp` cache hit + `Exec`, 52 KB) | 755.5 ns | 271.0 ns | **2.79x** |
-| **Repeated search** (reused `RegExp.Exec`, 52 KB) | 539.4 ns | 166.2 ns | **3.25x** |
+| **Single-time usage (no-cache, cold run)** (`new RegExp` + `Exec`, 52K-char text) | 74.43 µs | 17.50 µs | **4.25x** |
+| **Cached construction + match** (`new RegExp` cache hit + `Exec`, 52K-char text) | 755.5 ns | 271.0 ns | **2.79x** |
+| **Repeated search** (reused `RegExp.Exec`, 52K-char text) | 539.4 ns | 166.2 ns | **3.25x** |
 | **Repeated short-string test** (reused `RegExp.Test`, ~25 chars) | 44.4 ns | 41.0 ns | **1.08x** |
-| **Repeated global match-all** (reused `/g` `RegExp.Exec` loop, 52 KB) | 73.71 µs | 19.03 µs | **3.87x** |
+| **Repeated global match-all** (reused `/g` `RegExp.Exec` loop, 52K-char text) | 73.71 µs | 19.03 µs | **3.87x** |
 
-*(Higher `Delta` = faster than V8. On catastrophic ReDoS `(a+)+b` against 28 chars, Regine's linear fallback runs in `22.6 µs` cold / `7.1 µs` hot vs `~9.8 s` in V8 — >439,000x faster.)*
+*(Higher `Delta` = faster than V8. On catastrophic ReDoS `(a+)+b` against 27 chars `"a".repeat(26) + "c"`, Regine's linear fallback runs in `22.6 µs` cold / `7.1 µs` hot vs `~9.8 s` in V8 — >439,000x faster.)*
+
+### Benchmark Protocol
+
+Implemented in [`V8ComparisonRunner.cs`](benchmarks/Regine.Benchmarks/V8ComparisonRunner.cs), [`v8_bench.mjs`](benchmarks/Regine.Benchmarks/v8_bench.mjs), and [`BenchmarkWorkloads.cs`](benchmarks/Regine.Benchmarks/BenchmarkWorkloads.cs) (reproducible via `dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --v8`):
+
+- **Environment**: Same machine (Windows x64, AMD EPYC 7763), `.NET 11.0.0` (`Release`) vs `Node v26.14.0` (`V8 14.6.202.34-node.58`), run sequentially per suite with identical UTF-16 corpus and workloads; every workload asserts identical match indices or match counts between both engines.
+- **Inputs**:
+  - *52K-char corpus* (`51,950` chars ASCII / `52,348` chars Unicode): 8 synthetic log, URL, JSON, HTML, and prose lines repeated 60 times (480 lines) plus a final epilogue line containing a rare literal needle (`Sherlock Holmes`) so single-match literal searches traverse the full text while `/g` sweeps match across all 481 lines.
+  - *Short inputs*: 15–35 char strings (e.g. `"alice.smith@example.com"`, `"192.168.10.42"`) isolating per-call dispatch and match latency.
+- **Workloads**: 13 non-ReDoS patterns — exact literal, ignore-case literal, 5-way multi-literal alternation, ISO date with captures, email, URL, strict IPv4, word run (`\b\w+\b`), JSON string, HTML tag with backreference, lookbehind price (`(?<=\$)\d+(?:\.\d{2})?`), Unicode script (`\p{Script=Greek}+` `/u`), and ES2024 unicodeSets subtraction (`[[a-z]--[aeiou]]{5,}` `/v`) — plus 1 ReDoS probe (`(a+)+b` against 27 chars, reported separately so it does not skew the geometric mean). Global match-all runs the 9 workloads that occur repeatedly throughout the corpus.
+- **Anti-shortcut controls**:
+  - Node is launched with `--no-regexp-results-cache`, and both engines cycle through an **8-string ring buffer** of distinct string allocations with identical content so neither engine can memoize repeated identical string references.
+- **Per-scenario methodology**:
+  - **Single-time usage (no-cache, cold run)**: measures steady-state per-pattern compile + first match (not OS process startup). Node runs with `--expose-gc --no-compilation-cache --no-regexp-results-cache` and invokes `global.gc()` 3x before each of 15 samples with a freshly sliced pattern string (`new RegExp(pat, flags).exec(input)`). Regine uses `UseCache = false` (bypassing both Bytecode and Tier-1 IL caches) across 25 samples (`new RegExp(pat, flags, uncachedOpts).Exec(input)`). Both report the median sample.
+  - **Cached construction + match**: warms each engine's built-in compilation cache (`CompilationCacheRegExp` in V8, `RegExpCache` in Regine), then times `new RegExp(pat, flags).exec(ring[i & 7])` / `.Exec(...)` over 5 calibrated batches (~120–150 ms each, taking the median batch).
+  - **Repeated search / short-string test / global match-all**: compiles one `RegExp` instance outside the timed loop (allowing both V8 Irregexp and Regine Tier-1 IL to tier up during warmup), then times `re.exec(...)`, `re.test(...)`, or `while (re.exec(s) !== null) count++` vs the identical `RegExp` API in Regine across 5 calibrated batches (~120–150 ms each, taking the median).
+- **Aggregation**: Each table cell is the geometric mean latency across the suite's non-ReDoS workloads; because $\text{geomean}(a_i) / \text{geomean}(b_i) = \text{geomean}(a_i / b_i)$, `Delta` is both the ratio of the two columns and the geometric mean of per-workload speedups.
 
 ## Safety & Mitigations
 
