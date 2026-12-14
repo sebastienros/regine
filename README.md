@@ -75,13 +75,24 @@ var custom = new RegExp(pattern, "g", new RegExpOptions
 # Build & test across both net10.0 and net11.0 (CPM + native MTP v2 + xUnit v3, including V8 14.6 differential tests)
 dotnet test -c Release
 
-# Run head-to-head benchmark suite vs V8 14.6 and .NET Regex
-dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release
-dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net10.0 -c Release
+# List all reusable BenchmarkDotNet regression suites (Cold, Cache, Hot/Search, Hot/Global, ShortString, Tiers, Comparison)
+dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --list flat
 
-# Run BenchmarkDotNet microbenchmarks with MemoryDiagnoser
-dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --bdn
+# Run a targeted BenchmarkDotNet suite (with MemoryDiagnoser)
+dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --filter *HotGlobalBenchmarks* --job short
+
+# Compare a PR branch against main locally (regression check)
+git checkout main
+dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --filter *HotGlobalBenchmarks* --job short --exporters json --artifacts BenchmarkDotNet.Artifacts.base
+git checkout my-pr-branch
+dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --filter *HotGlobalBenchmarks* --job short --exporters json --artifacts BenchmarkDotNet.Artifacts.pr
+node tools/compare_benchmarks.mjs BenchmarkDotNet.Artifacts.base BenchmarkDotNet.Artifacts.pr --threshold 10
+
+# Run head-to-head benchmark suite vs V8 14.6 and .NET Regex
+dotnet run --project benchmarks/Regine.Benchmarks/Regine.Benchmarks.csproj -f net11.0 -c Release -- --v8
 ```
+
+In GitHub Actions, apply the `run-benchmarks` label to a PR (or trigger the **Benchmarks** workflow manually via `workflow_dispatch`) to run base-vs-PR BenchmarkDotNet comparisons on the same runner VM and generate a Markdown regression report.
 
 ## License
 
