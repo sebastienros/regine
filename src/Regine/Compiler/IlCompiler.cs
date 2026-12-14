@@ -86,7 +86,7 @@ public static unsafe class IlRuntimeHelpers
     public static int GetIntSpanItem(int* pCaps, int index) => pCaps[index];
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static bool IsTimedOut(long deadlineTicks) => Stopwatch.GetTimestamp() >= deadlineTicks;
+    public static bool IsTimedOut(ref long deadlineTicks) => CompiledRegExpCore.CheckDeadline(ref deadlineTicks);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void SetIntSpanItem(int* pCaps, int index, int value) => pCaps[index] = value;
@@ -673,7 +673,7 @@ public sealed class IlCompiler
                     {
                         return true; // Zero backtracking needed!
                     }
-                    if (q.Min == 0 && q.Max == 1 && !q.Body.CanMatchEmpty && q.CaptureStart == 0)
+                    if (q.Min == 0 && q.Max == 1 && !q.Body.CanMatchEmpty)
                     {
                         needsBacktrack = true;
                         return IsSupportedByIl(q.Body, nextNode, ref remainingNodes, out _);
@@ -692,6 +692,17 @@ public sealed class IlCompiler
                                 return false;
                             remainingNodes -= (int)extraCost;
                         }
+                        return true;
+                    }
+                    // Deterministic-body non-empty greedy/possessive quantifier (e.g. `(?:\s*\[)+`, `(?:[a-z0-9-]+\.)+`)
+                    if (q.CaptureStart == 0 && !q.Body.CanMatchEmpty
+                        && q.QuantifierType != QuantifierType.NonGreedy
+                        && IsPureDeterministic(q.Body))
+                    {
+                        if (!IsSupportedByIl(q.Body, nextNode, ref remainingNodes, out _))
+                            return false;
+                        if (q.QuantifierType != QuantifierType.Possessive && q.Min != q.Max)
+                            needsBacktrack = true;
                         return true;
                     }
                     return false;
@@ -883,7 +894,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Bgt, lblSkipCandTimeout);
         _il.Emit(OpCodes.Ldc_I4, 256);
         _il.Emit(OpCodes.Stloc, _locTimeoutCounter);
-        _il.Emit(OpCodes.Ldarg_S, (byte)7);
+        _il.Emit(OpCodes.Ldarga_S, (byte)7);
         _il.Emit(OpCodes.Call, s_isTimedOut);
         _il.Emit(OpCodes.Brtrue, _lblReturnTimedOut);
         _il.MarkLabel(lblSkipCandTimeout);
@@ -1648,7 +1659,7 @@ public sealed class IlCompiler
         _il.Emit(OpCodes.Ldc_I4_0);
         _il.Emit(OpCodes.Conv_I8);
         _il.Emit(OpCodes.Beq, lblSkipBtTimeout);
-        _il.Emit(OpCodes.Ldarg_S, (byte)7);
+        _il.Emit(OpCodes.Ldarga_S, (byte)7);
         _il.Emit(OpCodes.Call, s_isTimedOut);
         _il.Emit(OpCodes.Brtrue, _lblReturnTimedOut);
         _il.MarkLabel(lblSkipBtTimeout);
@@ -2413,6 +2424,13 @@ public sealed class IlCompiler
                         if (!IsPureDeterministic(s.Items[i])) return false;
                     return true;
                 }
+            case RegExpNodeKind.Quantifier:
+                {
+                    var q = (QuantifierNode)node;
+                    return q.CaptureStart == 0
+                        && (q.QuantifierType == QuantifierType.Possessive || q.Min == q.Max)
+                        && ExtractFastCharClass(q.Body) is { IsEmpty: false };
+                }
             default:
                 return false;
         }
@@ -2444,6 +2462,145 @@ public sealed class IlCompiler
                     _il.Emit(OpCodes.Stloc, _locChar);
                     EmitInlineCharTest(cc, _locChar, lblFail);
                     EmitAdvancePos(1);
+                    break;
+                }
+            case RegExpNodeKind.Quantifier:
+                {
+                    var q = (QuantifierNode)node;
+                    CharClassNode cc = ExtractFastCharClass(q.Body)!;
+                    if (q.Min == 0 && q.Max == 1)
+                    {
+                        Label lblSkip = _il.DefineLabel();
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Ldloc, _locTextLen);
+                        _il.Emit(OpCodes.Bge, lblSkip);
+                        _il.Emit(OpCodes.Ldloc, _locTextRef);
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Call, s_readChar);
+                        _il.Emit(OpCodes.Stloc, _locChar);
+                        EmitInlineCharTest(cc, _locChar, lblSkip);
+                        EmitAdvancePos(1);
+                        _il.MarkLabel(lblSkip);
+                        break;
+                    }
+                    if (q.Min == q.Max && q.Min <= 8)
+                    {
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Ldc_I4, q.Min);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Ldloc, _locTextLen);
+                        _il.Emit(OpCodes.Bgt, lblFail);
+                        for (int i = 0; i < q.Min; i++)
+                        {
+                            _il.Emit(OpCodes.Ldloc, _locTextRef);
+                            EmitPosPlusOffset(i);
+                            _il.Emit(OpCodes.Call, s_readChar);
+                            _il.Emit(OpCodes.Stloc, _locChar);
+                            EmitInlineCharTest(cc, _locChar, lblFail);
+                        }
+                        EmitAdvancePos(q.Min);
+                        break;
+                    }
+                    if (q.Min > 0)
+                    {
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Ldc_I4, q.Min);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Ldloc, _locTextLen);
+                        _il.Emit(OpCodes.Bgt, lblFail);
+                    }
+
+                    // capLen = min(textLen - pos, q.Max) -> _locTmp2
+                    _il.Emit(OpCodes.Ldloc, _locTextLen);
+                    _il.Emit(OpCodes.Ldloc, _locPos);
+                    _il.Emit(OpCodes.Sub);
+                    if (q.Max != int.MaxValue)
+                    {
+                        Label lblKeep = _il.DefineLabel();
+                        _il.Emit(OpCodes.Dup);
+                        _il.Emit(OpCodes.Ldc_I4, q.Max);
+                        _il.Emit(OpCodes.Ble, lblKeep);
+                        _il.Emit(OpCodes.Pop);
+                        _il.Emit(OpCodes.Ldc_I4, q.Max);
+                        _il.MarkLabel(lblKeep);
+                    }
+                    _il.Emit(OpCodes.Stloc, _locTmp2);
+
+                    if (cc.IsDotAllAny)
+                    {
+                        _il.Emit(OpCodes.Ldloc, _locTmp2);
+                        _il.Emit(OpCodes.Stloc, _locTmp);
+                    }
+                    else if (q.Max <= 16 && HasFastInlineCharTest(cc))
+                    {
+                        EmitInlineCountPrefixLoop(cc, _locTmp2, _locTmp);
+                    }
+                    else if (HasFastInlineCharTest(cc))
+                    {
+                        Label lblLimitReady = _il.DefineLabel();
+                        Label lblCountDone = _il.DefineLabel();
+
+                        _il.Emit(OpCodes.Ldloc, _locTmp2);
+                        _il.Emit(OpCodes.Dup);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.Emit(OpCodes.Ble, lblLimitReady);
+                        _il.Emit(OpCodes.Pop);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.MarkLabel(lblLimitReady);
+                        _il.Emit(OpCodes.Stloc, _locTmp3);
+
+                        EmitInlineCountPrefixLoop(cc, _locTmp3, _locTmp);
+
+                        _il.Emit(OpCodes.Ldloc, _locTmp);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.Emit(OpCodes.Blt, lblCountDone);
+                        _il.Emit(OpCodes.Ldloc, _locTmp2);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.Emit(OpCodes.Ble, lblCountDone);
+
+                        int ccIdx = AddCharClass(cc);
+                        _il.Emit(OpCodes.Ldarg_S, (byte)4);
+                        _il.Emit(OpCodes.Ldfld, s_resCharClasses);
+                        _il.Emit(OpCodes.Ldc_I4, ccIdx);
+                        _il.Emit(OpCodes.Ldelem_Ref);
+                        _il.Emit(OpCodes.Ldloc, _locTextRef);
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Ldloc, _locTmp2);
+                        _il.Emit(OpCodes.Ldc_I4, 32);
+                        _il.Emit(OpCodes.Sub);
+                        _il.Emit(OpCodes.Call, s_countCcPrefix);
+                        _il.Emit(OpCodes.Ldloc, _locTmp);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Stloc, _locTmp);
+
+                        _il.MarkLabel(lblCountDone);
+                    }
+                    else
+                    {
+                        int ccIdx = AddCharClass(cc);
+                        _il.Emit(OpCodes.Ldarg_S, (byte)4);
+                        _il.Emit(OpCodes.Ldfld, s_resCharClasses);
+                        _il.Emit(OpCodes.Ldc_I4, ccIdx);
+                        _il.Emit(OpCodes.Ldelem_Ref);
+                        _il.Emit(OpCodes.Ldloc, _locTextRef);
+                        _il.Emit(OpCodes.Ldloc, _locPos);
+                        _il.Emit(OpCodes.Ldloc, _locTmp2);
+                        _il.Emit(OpCodes.Call, s_countCcPrefix);
+                        _il.Emit(OpCodes.Stloc, _locTmp);
+                    }
+
+                    if (q.Min > 0)
+                    {
+                        _il.Emit(OpCodes.Ldloc, _locTmp);
+                        _il.Emit(OpCodes.Ldc_I4, q.Min);
+                        _il.Emit(OpCodes.Blt, lblFail);
+                    }
+                    _il.Emit(OpCodes.Ldloc, _locPos);
+                    _il.Emit(OpCodes.Ldloc, _locTmp);
+                    _il.Emit(OpCodes.Add);
+                    _il.Emit(OpCodes.Stloc, _locPos);
                     break;
                 }
             case RegExpNodeKind.Atom:
@@ -2707,7 +2864,7 @@ public sealed class IlCompiler
         }
 
         // 1. Fast BMP single-char-class or 1-char atom quantifier!
-        CharClassNode? cc = ExtractFastCharClass(q.Body);
+        CharClassNode? cc = q.CaptureStart == 0 ? ExtractFastCharClass(q.Body) : null;
         if (cc is not null)
         {
             if (cc.IsEmpty)
@@ -3185,7 +3342,7 @@ public sealed class IlCompiler
         }
 
         // 1b. Unicode negated-BMP-non-surrogate quantifier (`.`, `[^/\s?#]`, `[^\s#]`, `[^u-z]` in /u mode!)
-        CharClassNode? ucc = ExtractUnicodeNegatedFastClass(q.Body);
+        CharClassNode? ucc = q.CaptureStart == 0 ? ExtractUnicodeNegatedFastClass(q.Body) : null;
         if (ucc is not null && q.QuantifierType != QuantifierType.NonGreedy
             && (q.Max == int.MaxValue ? q.Min <= 1 : q.Max <= 1024))
         {
@@ -3356,7 +3513,7 @@ public sealed class IlCompiler
             }
         }
 
-        // 2. Simple optional `?` (min=0, max=1, non-empty body, no captures)
+        // 2. Simple optional `?` (min=0, max=1, non-empty body; captures automatically undone on backtrack via BtUndoCapture!)
         if (q.Min == 0 && q.Max == 1)
         {
             if (q.QuantifierType != QuantifierType.NonGreedy)
@@ -3409,6 +3566,89 @@ public sealed class IlCompiler
             }
             return;
         }
+
+        // 4. Deterministic-body non-empty greedy/possessive quantifier (e.g., `(?:\s*\[)+`, `(?:[a-z0-9-]+\.)+`, `(?:ab)+`)
+        if (q.CaptureStart == 0 && !q.Body.CanMatchEmpty
+            && q.QuantifierType != QuantifierType.NonGreedy
+            && IsPureDeterministic(q.Body))
+        {
+            EmitDeterministicBodyQuantifier(q, nextNode);
+        }
+    }
+
+    private void EmitDeterministicBodyQuantifier(QuantifierNode q, RegExpNode? nextNode)
+    {
+        bool needBt = q.QuantifierType != QuantifierType.Possessive && q.Min != q.Max && nextNode is not null;
+        bool trackCount = q.Min > 0 || q.Max != int.MaxValue;
+
+        var locSavedPos = _il.DeclareLocal(typeof(int));
+        LocalBuilder? locCount = trackCount ? _il.DeclareLocal(typeof(int)) : null;
+
+        Label lblLoop = _il.DefineLabel();
+        Label lblIterFail = _il.DefineLabel();
+        Label lblLoopDone = _il.DefineLabel();
+        Label lblAfter = _il.DefineLabel();
+        int btIdAfter = needBt ? RegisterBtTarget(lblAfter) : -1;
+
+        if (trackCount)
+        {
+            _il.Emit(OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Stloc, locCount!);
+        }
+
+        _il.MarkLabel(lblLoop);
+        if (q.Max != int.MaxValue)
+        {
+            _il.Emit(OpCodes.Ldloc, locCount!);
+            _il.Emit(OpCodes.Ldc_I4, q.Max);
+            _il.Emit(OpCodes.Bge, lblLoopDone);
+        }
+
+        _il.Emit(OpCodes.Ldloc, _locPos);
+        _il.Emit(OpCodes.Stloc, locSavedPos);
+
+        EmitDeterministicNode(q.Body, lblIterFail);
+
+        if (needBt)
+        {
+            if (q.Min > 0)
+            {
+                Label lblSkipPush = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, locCount!);
+                _il.Emit(OpCodes.Ldc_I4, q.Min);
+                _il.Emit(OpCodes.Blt, lblSkipPush);
+                EmitPushBtJumpWithPos(btIdAfter, locSavedPos);
+                _il.MarkLabel(lblSkipPush);
+            }
+            else
+            {
+                EmitPushBtJumpWithPos(btIdAfter, locSavedPos);
+            }
+        }
+
+        if (trackCount)
+        {
+            _il.Emit(OpCodes.Ldloc, locCount!);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Add);
+            _il.Emit(OpCodes.Stloc, locCount!);
+        }
+
+        _il.Emit(OpCodes.Br, lblLoop);
+
+        _il.MarkLabel(lblIterFail);
+        _il.Emit(OpCodes.Ldloc, locSavedPos);
+        _il.Emit(OpCodes.Stloc, _locPos);
+
+        _il.MarkLabel(lblLoopDone);
+        if (q.Min > 0)
+        {
+            _il.Emit(OpCodes.Ldloc, locCount!);
+            _il.Emit(OpCodes.Ldc_I4, q.Min);
+            _il.Emit(OpCodes.Blt, _lblBacktrack);
+        }
+
+        _il.MarkLabel(lblAfter);
     }
 
     private void EmitInlineCountPrefixLoop(CharClassNode cc, LocalBuilder capLenLocal, LocalBuilder outRunLocal)

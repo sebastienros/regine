@@ -66,7 +66,7 @@ public static class BytecodeInterpreter
             if (sticky)
             {
                 if (capRegsLen > 2) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, text, ref textRef, len, startIndex, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, startIndex, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, ref deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     captureRegisters[0] = startIndex;
@@ -78,14 +78,14 @@ public static class BytecodeInterpreter
             int candChecks = 0;
             while (pos + minLen <= len)
             {
-                if (deadlineTicks != 0 && (++candChecks & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                if (deadlineTicks != 0 && (++candChecks & 255) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                     return MatchStatus.TimedOut;
 
                 int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
                 if (cand < 0) return MatchStatus.NoMatch;
 
                 if (capRegsLen > 2) captureRegisters.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, captureRegisters, loopRegs, ref btStack, ref rentedBt, ref budget, ref deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     captureRegisters[0] = cand;
@@ -154,7 +154,7 @@ public static class BytecodeInterpreter
         {
             while (pos <= len && pos + minLen <= len)
             {
-                if (deadlineTicks != 0 && (++candChecks & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                if (deadlineTicks != 0 && (++candChecks & 255) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                     return -2;
 
                 int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
@@ -162,7 +162,7 @@ public static class BytecodeInterpreter
 
                 int budget = budgetPerMatch;
                 if (capRegsLen > 2) capRegs.Slice(2, capRegsLen - 2).Fill(-1);
-                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, capRegs, loopRegs, ref btStack, ref rentedBt, ref budget, deadlineTicks, out int endPos);
+                var status = RunAtPosition(program, text, ref textRef, len, cand, startIp: 0, capRegs, loopRegs, ref btStack, ref rentedBt, ref budget, ref deadlineTicks, out int endPos);
                 if (status == MatchStatus.Matched)
                 {
                     count++;
@@ -241,7 +241,7 @@ public static class BytecodeInterpreter
 
         while (pos + minLen <= len)
         {
-            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 return MatchStatus.TimedOut;
 
             int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
@@ -290,7 +290,7 @@ public static class BytecodeInterpreter
 
         while (pos + minLen <= len)
         {
-            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 return MatchStatus.TimedOut;
 
             int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
@@ -327,7 +327,7 @@ public static class BytecodeInterpreter
 
         while (pos <= len && pos + minLen <= len)
         {
-            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && (++candChecks & 255) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 return -2;
 
             int cand = prefilter.FindNextCandidate(text, pos, minLen, out int failAdvanceTo);
@@ -634,7 +634,7 @@ public static class BytecodeInterpreter
         ref Span<int> btStack,
         ref int[]? rentedBt,
         ref int budget,
-        long deadlineTicks,
+        ref long deadlineTicks,
         out int endPos)
     {
         ref int codeRef = ref Polyfill.GetArrayDataReference(program.Code);
@@ -664,7 +664,7 @@ public static class BytecodeInterpreter
                     if (deadlineTicks != 0 && --timeoutCounter <= 0)
                     {
                         timeoutCounter = 1024;
-                        if (Stopwatch.GetTimestamp() >= deadlineTicks)
+                        if (CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                         {
                             endPos = -1;
                             return MatchStatus.TimedOut;
@@ -1347,7 +1347,7 @@ public static class BytecodeInterpreter
                             isPositive, capStart, capEnd,
                             capRegs, loopRegs.Length,
                             ref btStack, ref rentedBt, ref btTop,
-                            ref budget, deadlineTicks,
+                            ref budget, ref deadlineTicks,
                             out bool lookaroundSucceeded);
 
                         if (subStatus == MatchStatus.BacktrackLimitExceeded || subStatus == MatchStatus.TimedOut)
@@ -1369,7 +1369,7 @@ public static class BytecodeInterpreter
             if (deadlineTicks != 0 && --timeoutCounter <= 0)
             {
                 timeoutCounter = 1024;
-                if (Stopwatch.GetTimestamp() >= deadlineTicks)
+                if (CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 {
                     endPos = -1;
                     return MatchStatus.TimedOut;
@@ -1614,7 +1614,7 @@ public static class BytecodeInterpreter
         ref int[]? rentedBt,
         ref int btTop,
         ref int budget,
-        long deadlineTicks,
+        ref long deadlineTicks,
         out bool lookaroundSucceeded)
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
@@ -1632,7 +1632,7 @@ public static class BytecodeInterpreter
         MatchStatus subStatus;
         try
         {
-            subStatus = RunAtPosition(program, text, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, deadlineTicks, out _);
+            subStatus = RunAtPosition(program, text, ref textRef, textLen, pos, bodyStartIp, capRegs, subLoopRegs, ref subBt, ref subRentedBt, ref budget, ref deadlineTicks, out _);
         }
         finally
         {

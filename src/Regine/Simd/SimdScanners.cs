@@ -248,65 +248,13 @@ public static class SimdScanners
     }
 
     /// <summary>
-    /// 2-anchor AVX2 case-sensitive literal search: avoids Span.IndexOf's single-first-char collision
-    /// on common-prefix needles like "aei", "the", "ing" by checking both first and last char in 32-char AVX2!
+    /// Case-sensitive literal search delegating to runtime-vectorized <see cref="MemoryExtensions.IndexOf{T}(ReadOnlySpan{T}, ReadOnlySpan{T})"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int IndexOfLiteralFast(ReadOnlySpan<char> haystack, string needle)
     {
         int nLen = needle.Length;
-        int hLen = haystack.Length;
-        if (nLen == 0) return 0;
-        if (nLen > hLen) return -1;
         if (nLen == 1) return haystack.IndexOf(needle[0]);
-
-#if !NETSTANDARD2_0
-        if (Avx2.IsSupported && hLen - nLen >= 32)
-        {
-            ref char hRef = ref MemoryMarshal.GetReference(haystack);
-            int lastStart = hLen - nLen;
-            int lastOff = nLen - 1;
-            var vFirst = Vector256.Create((ushort)needle[0]);
-            var vLast = Vector256.Create((ushort)needle[lastOff]);
-            int i = 0;
-            int vecLimit32 = lastStart - 31;
-
-            while (i <= vecLimit32)
-            {
-                var eq0 = Vector256.Equals(Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref hRef, i))), vFirst)
-                        & Vector256.Equals(Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref hRef, i + lastOff))), vLast);
-                var eq1 = Vector256.Equals(Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref hRef, i + 16))), vFirst)
-                        & Vector256.Equals(Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref hRef, i + 16 + lastOff))), vLast);
-
-                if ((uint)Avx2.MoveMask((eq0 | eq1).AsByte()) != 0)
-                {
-                    uint m0 = (uint)Avx2.MoveMask(eq0.AsByte());
-                    while (m0 != 0)
-                    {
-                        int lane = BitOperations.TrailingZeroCount(m0) >> 1;
-                        int cand = i + lane;
-                        if (nLen == 2 || EqualsLiteralAt(ref hRef, cand, needle))
-                            return cand;
-                        m0 &= ~(3u << (lane << 1));
-                    }
-                    uint m1 = (uint)Avx2.MoveMask(eq1.AsByte());
-                    while (m1 != 0)
-                    {
-                        int lane = BitOperations.TrailingZeroCount(m1) >> 1;
-                        int cand = i + 16 + lane;
-                        if (nLen == 2 || EqualsLiteralAt(ref hRef, cand, needle))
-                            return cand;
-                        m1 &= ~(3u << (lane << 1));
-                    }
-                }
-                i += 32;
-            }
-
-            int rel = haystack.Slice(i).IndexOf(needle.AsSpan());
-            return rel < 0 ? -1 : i + rel;
-        }
-#endif
-
         return haystack.IndexOf(needle.AsSpan());
     }
 
@@ -1305,7 +1253,17 @@ public static class SimdScanners
                 case CharClassFastKind.AsciiLetter: return IndexOfAsciiLetter(span);
                 case CharClassFastKind.AsciiWord:
 #if !NETSTANDARD2_0
-                    return span.IndexOfAny(AsciiWordSearchValues);
+                    {
+                        ref char r = ref MemoryMarshal.GetReference(span);
+                        int limit = Math.Min(span.Length, 16);
+                        for (int n = 0; n < limit; n++)
+                        {
+                            if (UnicodeData.IsAsciiWordChar(Unsafe.Add(ref r, n))) return n;
+                        }
+                        if (limit == span.Length) return -1;
+                        int rel = span.Slice(limit).IndexOfAny(AsciiWordSearchValues);
+                        return rel < 0 ? -1 : limit + rel;
+                    }
 #else
                     return IndexOfAsciiBitmapScalar(span);
 #endif

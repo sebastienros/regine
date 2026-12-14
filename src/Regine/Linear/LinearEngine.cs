@@ -179,7 +179,7 @@ public sealed class LinearEngine
 
             for (int pos = searchStart; pos <= len; pos++)
             {
-                if (deadlineTicks != 0 && (pos & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                if (deadlineTicks != 0 && (pos & 255) == 255 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                     return MatchStatus.TimedOut;
 
                 // Spawn a new start thread at `pos` ONLY if we haven't found a match yet (and if sticky, ONLY at startIndex!)
@@ -771,7 +771,7 @@ public sealed class LinearEngine
                 // Tightest hot loop (start-anchored & unprefiltered): ZERO imul, ZERO bounds checks, SINGLE branch!
                 for (int i = pos; i < len; i++)
                 {
-                    if (deadlineTicks != 0 && (i & 4095) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                    if (deadlineTicks != 0 && (i & 4095) == 4095 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                         return -2;
                     char ch = Unsafe.Add(ref textRef, i);
                     int cls = ch < 128 ? Unsafe.Add(ref asciiRef, ch) : ClassifyNonAscii(ch);
@@ -797,7 +797,7 @@ public sealed class LinearEngine
             {
                 for (int i = pos; i < len; i++)
                 {
-                    if (deadlineTicks != 0 && (i & 4095) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                    if (deadlineTicks != 0 && (i & 4095) == 4095 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                         return -2;
                     char ch = Unsafe.Add(ref textRef, i);
                     int cls = ch < 128 ? Unsafe.Add(ref asciiRef, ch) : ClassifyNonAscii(ch);

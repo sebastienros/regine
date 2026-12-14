@@ -185,6 +185,26 @@ internal sealed class CompiledRegExpCore
     internal void ThrowTimeout(TimeSpan timeout) =>
         throw new RegExpMatchTimeoutException(Source, timeout);
 
+    /// <summary>
+    /// Checks a deadline encoded as: 0 = infinite, &lt; 0 = deferred duration (-timeoutTicks), &gt; 0 = materialized timestamp.
+    /// Materializes a deferred deadline lazily on the first periodic stride check, avoiding Stopwatch.GetTimestamp() on short calls.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool CheckDeadline(ref long deadlineTicks)
+    {
+        long d = deadlineTicks;
+        if (d == 0) return false;
+        long now = Stopwatch.GetTimestamp();
+        if (d < 0)
+        {
+            long duration = -d;
+            long mat = (long.MaxValue - now <= duration) ? long.MaxValue : now + duration;
+            deadlineTicks = mat == 0 ? 1 : mat;
+            return false;
+        }
+        return now >= d;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private unsafe MatchStatus RunIl(
         CompiledIlArtifact jit,
@@ -251,12 +271,9 @@ internal sealed class CompiledRegExpCore
             startIndex--;
         }
 
-        // Engine 1: Zero-compile specialized SIMD fast paths (instant first run & peak repeated speed!)
+        // Engine 1: Zero-compile specialized SIMD fast paths (O(n) non-backtracking; instant first run & peak repeated speed!)
         if (Specialized is not null)
         {
-            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                ThrowTimeout(matchTimeout);
-
             if (Specialized.TryFindMatch(text, startIndex, sticky, out int s, out int e))
             {
                 captureRegisters[0] = s;
@@ -328,8 +345,6 @@ internal sealed class CompiledRegExpCore
 
         if (Specialized is not null)
         {
-            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                ThrowTimeout(matchTimeout);
             return Specialized.IsMatchFast(text, startIndex, sticky);
         }
 
@@ -372,7 +387,7 @@ internal sealed class CompiledRegExpCore
             bool spUni = Flags.IsUnicodeMode();
             while (spPos <= spLen)
             {
-                if ((specCount & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                if (specCount > 0 && (specCount & 255) == 0 && CheckDeadline(ref deadlineTicks))
                     ThrowTimeout(matchTimeout);
                 if (!Specialized.TryFindMatch(text, spPos, sticky: false, out int s, out int e))
                     break;
@@ -403,7 +418,7 @@ internal sealed class CompiledRegExpCore
 
         while (pos <= len)
         {
-            if (deadlineTicks != 0 && (count & 255) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && count > 0 && (count & 255) == 0 && CheckDeadline(ref deadlineTicks))
                 ThrowTimeout(matchTimeout);
             if (!Execute(text, pos, sticky: false, regs, deadlineTicks, matchTimeout))
                 break;
@@ -424,7 +439,7 @@ internal sealed class CompiledRegExpCore
         long deadlineTicks,
         TimeSpan matchTimeout)
     {
-        if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+        if (deadlineTicks != 0 && CheckDeadline(ref deadlineTicks))
             ThrowTimeout(matchTimeout);
 
         // Backtrack limit exceeded -> seamlessly switch to O(m*n) Linear Engine (like V8's ReDoS fallback!)
@@ -471,7 +486,7 @@ public sealed class RegExp
     private readonly bool _global;
     private readonly bool _sticky;
     private readonly TimeSpan _matchTimeout;
-    private readonly long _matchTimeoutStopwatchTicks; // 0 when infinite (zero overhead!)
+    private readonly long _deferredDeadlineTicks; // 0 when infinite, < 0 (-timeoutTicks) when finite (deferred!)
 
     /// <summary>
     /// ECMAScript `lastIndex` state for global (`g`) and sticky (`y`) flags.
@@ -539,7 +554,7 @@ public sealed class RegExp
         _global = (flags & RegExpFlags.Global) != 0;
         _sticky = (flags & RegExpFlags.Sticky) != 0;
         _matchTimeout = options.MatchTimeout;
-        _matchTimeoutStopwatchTicks = ToStopwatchTicks(options.MatchTimeout);
+        _deferredDeadlineTicks = -ToStopwatchTicks(options.MatchTimeout);
     }
 
     private static void ValidatePatternAndFlags(string pattern, RegExpFlags flags, RegExpOptions options)
@@ -556,15 +571,6 @@ public sealed class RegExp
         double ticks = timeout.TotalSeconds * Stopwatch.Frequency;
         if (ticks >= long.MaxValue / 2) return long.MaxValue / 2;
         return Math.Max(1L, (long)ticks);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long ComputeDeadlineTicks()
-    {
-        long ticks = _matchTimeoutStopwatchTicks;
-        if (ticks == 0) return 0;
-        long d = Stopwatch.GetTimestamp() + ticks;
-        return d == 0 ? 1 : d;
     }
 
     // ---- Static One-Shot APIs (automatically backed by RegExpCache) ----
@@ -594,9 +600,8 @@ public sealed class RegExp
     public static bool IsMatch(ReadOnlySpan<char> input, string pattern, RegExpFlags flags, RegExpOptions options)
     {
         var core = GetOrCreateCore(pattern, flags, ref options);
-        long timeoutTicks = ToStopwatchTicks(options.MatchTimeout);
-        long deadlineTicks = timeoutTicks == 0 ? 0 : Math.Max(1L, Stopwatch.GetTimestamp() + timeoutTicks);
-        return core.IsMatchFast(input, 0, (flags & RegExpFlags.Sticky) != 0, deadlineTicks, options.MatchTimeout);
+        long deferredDeadline = -ToStopwatchTicks(options.MatchTimeout);
+        return core.IsMatchFast(input, 0, (flags & RegExpFlags.Sticky) != 0, deferredDeadline, options.MatchTimeout);
     }
 
     /// <summary>
@@ -635,7 +640,7 @@ public sealed class RegExp
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsMatch(ReadOnlySpan<char> input, int startIndex = 0)
     {
-        if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+        if (_specialized is not null)
         {
             if (startIndex > 0 && startIndex < input.Length && _core.Flags.IsUnicodeMode()
                 && char.IsLowSurrogate(input[startIndex]) && char.IsHighSurrogate(input[startIndex - 1]))
@@ -644,7 +649,7 @@ public sealed class RegExp
             }
             return _specialized.IsMatchFast(input, startIndex, _sticky);
         }
-        return _core.IsMatchFast(input, startIndex, _sticky, ComputeDeadlineTicks(), _matchTimeout);
+        return _core.IsMatchFast(input, startIndex, _sticky, _deferredDeadlineTicks, _matchTimeout);
     }
 
     /// <summary>
@@ -653,7 +658,7 @@ public sealed class RegExp
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryMatch(ReadOnlySpan<char> input, out RegExpMatchSpan match, int startIndex = 0)
     {
-        if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+        if (_specialized is not null)
         {
             if (startIndex > 0 && startIndex < input.Length && _core.Flags.IsUnicodeMode()
                 && char.IsLowSurrogate(input[startIndex]) && char.IsHighSurrogate(input[startIndex - 1]))
@@ -670,7 +675,7 @@ public sealed class RegExp
         }
         int regLen = (_core.CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-        if (_core.Execute(input, startIndex, _sticky, regs, ComputeDeadlineTicks(), _matchTimeout))
+        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout))
         {
             match = new RegExpMatchSpan(regs[0], regs[1] - regs[0]);
             return true;
@@ -685,20 +690,66 @@ public sealed class RegExp
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryMatch(ReadOnlySpan<char> input, Span<int> captureRegisters, int startIndex = 0)
     {
-        return _core.Execute(input, startIndex, Sticky, captureRegisters, ComputeDeadlineTicks(), _matchTimeout);
+        return _core.Execute(input, startIndex, Sticky, captureRegisters, _deferredDeadlineTicks, _matchTimeout);
     }
 
     /// <summary>
     /// Counts all non-overlapping matches in <paramref name="input"/> without allocating any match objects.
     /// </summary>
     public int Count(ReadOnlySpan<char> input, int startIndex = 0) =>
-        _core.CountMatchesFast(input, startIndex, ComputeDeadlineTicks(), _matchTimeout);
+        _core.CountMatchesFast(input, startIndex, _deferredDeadlineTicks, _matchTimeout);
 
     /// <summary>
     /// Zero-allocation ref-struct enumerator over all non-overlapping matches in <paramref name="input"/>.
     /// </summary>
     public ValueMatchEnumerator EnumerateMatches(ReadOnlySpan<char> input, int startIndex = 0) =>
-        new(_core, input, startIndex, ComputeDeadlineTicks(), _matchTimeout);
+        new(_core, input, startIndex, _deferredDeadlineTicks, _matchTimeout);
+
+    /// <summary>
+    /// Batch forward non-sticky match scan filling up to <paramref name="destination"/>.Length consecutive
+    /// non-overlapping matches. Stops after an empty match (leaving advancement to the caller) or when
+    /// <paramref name="destination"/> is full.
+    /// </summary>
+    public int FindMatches(ReadOnlySpan<char> input, Span<RegExpMatchSpan> destination, int startIndex = 0)
+    {
+        if ((uint)startIndex > (uint)input.Length || destination.IsEmpty)
+            return 0;
+
+        if (_specialized is not null)
+        {
+            if (startIndex > 0 && startIndex < input.Length && _core.Flags.IsUnicodeMode()
+                && char.IsLowSurrogate(input[startIndex]) && char.IsHighSurrogate(input[startIndex - 1]))
+            {
+                startIndex--;
+            }
+            return _specialized.FindMatches(input, startIndex, destination);
+        }
+
+        int regLen = (_core.CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        long deadline = _deferredDeadlineTicks;
+        int count = 0;
+        int pos = startIndex;
+        int len = input.Length;
+        while (count < destination.Length && pos <= len)
+        {
+            if (count > 0 && deadline != 0 && (count & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadline))
+                _core.ThrowTimeout(_matchTimeout);
+
+            if (!_core.Execute(input, pos, sticky: false, regs, deadline, _matchTimeout))
+                break;
+
+            int s = regs[0];
+            int e = regs[1];
+            int mLen = e - s;
+            destination[count++] = new RegExpMatchSpan(s, mLen);
+            if (mLen == 0)
+                break;
+
+            pos = e;
+        }
+        return count;
+    }
 
     // ---- Standard ECMAScript RegExp.prototype APIs ----
 
@@ -711,9 +762,9 @@ public sealed class RegExp
         Polyfill.ThrowIfNull(input, nameof(input));
         if (!_global && !_sticky)
         {
-            if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+            if (_specialized is not null)
                 return _specialized.IsMatchFast(input.AsSpan(), 0, sticky: false);
-            return _core.IsMatchFast(input.AsSpan(), 0, sticky: false, ComputeDeadlineTicks(), _matchTimeout);
+            return _core.IsMatchFast(input.AsSpan(), 0, sticky: false, _deferredDeadlineTicks, _matchTimeout);
         }
         return TestStateful(input.AsSpan());
     }
@@ -723,9 +774,9 @@ public sealed class RegExp
     {
         if (!_global && !_sticky)
         {
-            if (_specialized is not null && _matchTimeoutStopwatchTicks == 0)
+            if (_specialized is not null)
                 return _specialized.IsMatchFast(input, 0, sticky: false);
-            return _core.IsMatchFast(input, 0, sticky: false, ComputeDeadlineTicks(), _matchTimeout);
+            return _core.IsMatchFast(input, 0, sticky: false, _deferredDeadlineTicks, _matchTimeout);
         }
         return TestStateful(input);
     }
@@ -741,7 +792,7 @@ public sealed class RegExp
 
         int regLen = (_core.CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-        if (_core.Execute(input, startIndex, _sticky, regs, ComputeDeadlineTicks(), _matchTimeout))
+        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout))
         {
             LastIndex = regs[1];
             return true;
@@ -767,7 +818,7 @@ public sealed class RegExp
             return null;
         }
 
-        long deadlineTicks = ComputeDeadlineTicks();
+        long deadlineTicks = _deferredDeadlineTicks;
         if (_core.CaptureCount == 0)
         {
             Span<int> regs2 = stackalloc int[2];
@@ -858,11 +909,11 @@ public sealed class RegExp
         int len = input.Length;
         bool unicodeMode = _core.Flags.IsUnicodeMode();
         int regLen = (_core.CaptureCount + 1) * 2;
-        long deadlineTicks = ComputeDeadlineTicks();
+        long deadlineTicks = _deferredDeadlineTicks;
 
         while (pos <= len)
         {
-            if (deadlineTicks != 0 && (results.Count & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && results.Count > 0 && (results.Count & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 _core.ThrowTimeout(_matchTimeout);
 
             int[] regs = new int[regLen];
@@ -909,11 +960,11 @@ public sealed class RegExp
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
 
         StringBuilder? sb = null;
-        long deadlineTicks = ComputeDeadlineTicks();
+        long deadlineTicks = _deferredDeadlineTicks;
         int matchCount = 0;
         while (pos <= len)
         {
-            if (deadlineTicks != 0 && (matchCount & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && matchCount > 0 && (matchCount & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 _core.ThrowTimeout(_matchTimeout);
             if (!_core.Execute(input.AsSpan(), pos, Sticky, regs, deadlineTicks, _matchTimeout))
                 break;
@@ -1028,7 +1079,7 @@ public sealed class RegExp
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
         bool unicodeMode = _core.Flags.IsUnicodeMode();
 
-        long deadlineTicks = ComputeDeadlineTicks();
+        long deadlineTicks = _deferredDeadlineTicks;
         if (len == 0)
         {
             if (_core.Execute(input.AsSpan(), 0, sticky: false, regs, deadlineTicks, _matchTimeout)) return [];
@@ -1040,7 +1091,7 @@ public sealed class RegExp
         int splitChecks = 0;
         while (q < len)
         {
-            if (deadlineTicks != 0 && (splitChecks++ & 63) == 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+            if (deadlineTicks != 0 && (++splitChecks & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 _core.ThrowTimeout(_matchTimeout);
             if (!_core.Execute(input.AsSpan(), q, sticky: false, regs, deadlineTicks, _matchTimeout))
                 break;
@@ -1083,7 +1134,7 @@ public sealed class RegExp
         private int _pos;
         private RegExpMatchSpan _current;
         private readonly bool _unicodeMode;
-        private readonly long _deadlineTicks;
+        private long _deadlineTicks;
         private readonly TimeSpan _matchTimeout;
         private int _yieldCount;
 
@@ -1105,7 +1156,7 @@ public sealed class RegExp
         public bool MoveNext()
         {
             if (_pos > _input.Length) return false;
-            if (_deadlineTicks != 0 && (_yieldCount++ & 63) == 0 && Stopwatch.GetTimestamp() >= _deadlineTicks)
+            if (_deadlineTicks != 0 && (++_yieldCount & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref _deadlineTicks))
                 _core.ThrowTimeout(_matchTimeout);
 
             if (_core.Specialized is not null)

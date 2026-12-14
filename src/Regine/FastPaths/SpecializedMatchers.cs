@@ -40,6 +40,28 @@ public abstract class SpecializedMatcher
     }
 
     /// <summary>
+    /// Batch forward match scan filling up to <paramref name="destination"/>.Length consecutive non-overlapping matches.
+    /// Stops after an empty match (caller decides how to advance) or when <paramref name="destination"/> is full.
+    /// </summary>
+    public virtual int FindMatches(ReadOnlySpan<char> text, int startIndex, Span<RegExpMatchSpan> destination)
+    {
+        int count = 0;
+        int pos = startIndex;
+        int len = text.Length;
+        while (count < destination.Length && pos <= len && TryFindMatch(text, pos, sticky: false, out int s, out int e))
+        {
+            int mLen = e - s;
+            destination[count++] = new RegExpMatchSpan(s, mLen);
+            if (mLen == 0)
+            {
+                break;
+            }
+            pos = e;
+        }
+        return count;
+    }
+
+    /// <summary>
     /// Attempts to build a specialized zero-compile SIMD matcher for common regex shapes.
     /// Returns null if the pattern requires the general bytecode VM / Tier-1 IL JIT.
     /// </summary>
@@ -413,6 +435,44 @@ public sealed class LiteralFastMatcher : SpecializedMatcher
             return count;
         }
         return base.CountMatches(text, startIndex);
+    }
+
+    public override int FindMatches(ReadOnlySpan<char> text, int startIndex, Span<RegExpMatchSpan> destination)
+    {
+        if (!_anchorStart && !_anchorStartMl && !_anchorEnd && !_anchorEndMl && _literal.Length > 0)
+        {
+            int count = 0;
+            int maxCount = destination.Length;
+            int nLen = _literal.Length;
+            int pos = startIndex;
+            int tLen = text.Length;
+            if (nLen == 1)
+            {
+                char ch = _literal[0];
+                while (count < maxCount && pos < tLen)
+                {
+                    int idx = text.Slice(pos).IndexOf(ch);
+                    if (idx < 0) break;
+                    int matchStart = pos + idx;
+                    destination[count++] = new RegExpMatchSpan(matchStart, 1);
+                    pos = matchStart + 1;
+                }
+            }
+            else
+            {
+                ReadOnlySpan<char> litSpan = _literal.AsSpan();
+                while (count < maxCount && pos + nLen <= tLen)
+                {
+                    int idx = text.Slice(pos).IndexOf(litSpan);
+                    if (idx < 0) break;
+                    int matchStart = pos + idx;
+                    destination[count++] = new RegExpMatchSpan(matchStart, nLen);
+                    pos = matchStart + nLen;
+                }
+            }
+            return count;
+        }
+        return base.FindMatches(text, startIndex, destination);
     }
 }
 
@@ -917,5 +977,108 @@ public sealed class CharClassRunFastMatcher : SpecializedMatcher
             return count;
         }
         return base.CountMatches(text, startIndex);
+    }
+
+    public override int FindMatches(ReadOnlySpan<char> text, int startIndex, Span<RegExpMatchSpan> destination)
+    {
+        if (!_anchorStart && !_anchorEnd && _cc.CanStepBmpFast && _min >= 1)
+        {
+            int tLen = text.Length;
+            int cur = startIndex;
+            int count = 0;
+            int maxCount = destination.Length;
+            ref char textRef = ref MemoryMarshal.GetReference(text);
+
+            if (_wordBounded && cur > 0 && UnicodeData.IsAsciiWordChar(Unsafe.Add(ref textRef, cur - 1)))
+            {
+                while (cur < tLen && UnicodeData.IsAsciiWordChar(Unsafe.Add(ref textRef, cur))) cur++;
+            }
+
+            if (_cc.IsAsciiOnly
+                && _min == 1
+                && _max == int.MaxValue
+                && _qType != QuantifierType.NonGreedy)
+            {
+                ref byte tblRef = ref Polyfill.GetArrayDataReference(_cc.GetAsciiLookupTable());
+                while (count < maxCount && cur < tLen)
+                {
+                    int gapEnd = Math.Min(cur + 16, tLen);
+                    while (cur < gapEnd)
+                    {
+                        uint ch = Unsafe.Add(ref textRef, cur);
+                        if (ch < 128 && Unsafe.Add(ref tblRef, (nint)ch) != 0) break;
+                        cur++;
+                    }
+                    if (cur == gapEnd && cur < tLen)
+                    {
+                        uint ch = Unsafe.Add(ref textRef, cur);
+                        if (ch >= 128 || Unsafe.Add(ref tblRef, (nint)ch) == 0)
+                        {
+                            int idx = _cc.IndexOfMatch(text.Slice(cur));
+                            if (idx < 0) break;
+                            cur += idx;
+                        }
+                    }
+                    if (cur >= tLen) break;
+
+                    int start = cur;
+                    cur++;
+                    int runEnd = Math.Min(cur + 24, tLen);
+                    while (cur < runEnd)
+                    {
+                        uint ch = Unsafe.Add(ref textRef, cur);
+                        if (ch >= 128 || Unsafe.Add(ref tblRef, (nint)ch) == 0) break;
+                        cur++;
+                    }
+                    if (cur == runEnd && cur < tLen)
+                    {
+                        uint ch = Unsafe.Add(ref textRef, cur);
+                        if (ch < 128 && Unsafe.Add(ref tblRef, (nint)ch) != 0)
+                        {
+                            cur += _cc.CountMatchingPrefix(text.Slice(cur));
+                        }
+                    }
+
+                    destination[count++] = new RegExpMatchSpan(start, cur - start);
+                }
+                return count;
+            }
+
+            while (count < maxCount && cur + _min <= tLen)
+            {
+                int pos;
+                if (_cc.MatchesBmp(Unsafe.Add(ref textRef, cur)))
+                {
+                    pos = cur;
+                }
+                else
+                {
+                    int idx = _cc.IndexOfMatch(text.Slice(cur));
+                    if (idx < 0) break;
+                    pos = cur + idx;
+                }
+
+                if (_min == 1 && _max == 1)
+                {
+                    destination[count++] = new RegExpMatchSpan(pos, 1);
+                    cur = pos + 1;
+                    continue;
+                }
+
+                int runLen = 1 + _cc.CountMatchingPrefix(text.Slice(pos + 1));
+                if (runLen >= _min)
+                {
+                    int take = _qType == QuantifierType.NonGreedy ? _min : Math.Min(runLen, _max);
+                    destination[count++] = new RegExpMatchSpan(pos, take);
+                    cur = _wordBounded && take < runLen ? pos + runLen : pos + take;
+                }
+                else
+                {
+                    cur = pos + runLen;
+                }
+            }
+            return count;
+        }
+        return base.FindMatches(text, startIndex, destination);
     }
 }
