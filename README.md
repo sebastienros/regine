@@ -11,7 +11,7 @@
 - **Unicode**: Embedded 157 KB Unicode 17.0 / V8 14.6-verified Unicode table (General Categories, Binary Properties, 175 Scripts & Script_Extensions, complete official Properties of Strings including all 1,614 RGI ZWJ sequences, legacy `Canonicalize` and Unicode Simple Case Folding equivalence classes including `/ui` `ſ`/`K` rules, lazy-loaded with zero startup cost for ASCII patterns)
 - **Annex B**: Legacy octal escapes, `\8`/`\9`, quantifiable lookaheads, lone `{`/`}`/`]`, `[\d-a]`, `\c` / `[\c0]`, `\k` without named captures, lone surrogates
 
-## Multi-Tier Architecture & Hardening
+## Multi-Tier Architecture
 
 1. **Zero-Compile Specialized SIMD Fast Paths (`FastPaths/SpecializedMatchers.cs`)**:
    - Pure literals (exact, AVX2 ASCII ignore-case, and `/ui` Unicode), multi-literal alternations (`SearchValues<string>` & AVX2 Teddy scanner), wildcards (`.*`, `[^\n]*`), quantified character classes (`\d+`, `\w+`, `\b\w+\b`, `\p{Script=Greek}+`, `[[a-z]--[aeiou]]{5,}`), and single Unicode properties (`\p{L}`, `\p{Sm}`) execute immediately with zero compilation latency.
@@ -26,7 +26,7 @@
 6. **Non-Backtracking Linear-Time Engine (`Linear/LinearEngine.cs`)**:
    - Minterm-compressed Lazy DFA + Thompson NFA PikeVM for guaranteed $O(m \cdot n)$ ReDoS fallback and fast No-IL `IsMatch` promotion.
 7. **Lock-Free `XxHash64` Fixed-Size Caches (`RegExpCache.cs`)**:
-   - Separate direct-mapped lock-free arrays for **Bytecode** (`MaxSize`, default `1024`) and **Tier-1 IL** (`IlMaxSize`, default `256`), strictly bounding live cached `DynamicMethod` delegates.
+   - Separate lock-free fixed-size tables for **Bytecode** (direct-mapped, `MaxSize`, default `1024`) and **Tier-1 IL** (4-way set-associative, `IlMaxSize`, default `256`), strictly bounding live cached `DynamicMethod` delegates.
 8. **Optional CPU Evaluation Timeout (`RegExpOptions.MatchTimeout`)**:
    - Zero overhead when infinite (`RegExp.InfiniteMatchTimeout`); periodically checked across all 4 engines and shared across global `Count` / `MatchAll` / `Replace` / `Split` / `EnumerateMatches` calls, throwing `RegExpMatchTimeoutException`.
 
@@ -70,6 +70,40 @@ Geometric mean latency across equivalent ECMAScript `RegExp` operations (`exec`/
 | **Repeated global match-all** (reused `/g` `RegExp.Exec` loop, 52 KB) | 73.71 µs | 19.03 µs | **3.87x** |
 
 *(Higher `Delta` = faster than V8. On catastrophic ReDoS `(a+)+b` against 28 chars, Regine's linear fallback runs in `22.6 µs` cold / `7.1 µs` hot vs `~9.8 s` in V8 — >439,000x faster.)*
+
+## Safety & Mitigations
+
+Regine is designed to stay resilient against untrusted patterns and hostile inputs without sacrificing throughput on safe patterns:
+
+- **Catastrophic Backtracking (ReDoS) Defense**:
+  - *Compile-time detection & simplification*: `RegExpAnalyzer` promotes unambiguous greedy loops to zero-backtrack possessive loops (auto-atomicity), collapses pathological zero-width quantifier chains (e.g. `((?=x)|()|){4,5}?`), and statically detects exponential-backtracking shapes (such as `(a+)+` or `(a|aa)+`) to route eligible patterns directly to the non-backtracking engine on first run.
+  - *Automatic $O(m \cdot n)$ linear fallback*: If Tier-0 bytecode or Tier-1 IL exceeds `BacktrackBudget` (default `4,096` steps), Regine automatically falls back to the **Linear Engine** (minterm-compressed Lazy DFA for `IsMatch` + Thompson NFA PikeVM for captures), guaranteeing linear-time completion on eligible patterns.
+  - *State-explosion caps*: `LinearEngine` caps NFA construction at `2,048` instructions and `LazyDfa` caps alphabet split points at `256` and cached DFA states at `2,048` (falling back cleanly to PikeVM if exceeded).
+  - *Non-linear features*: Patterns using backreferences, lookarounds, or astral/`/ui` case-folding cannot run on the NFA/DFA linear engine and should always be paired with `MatchTimeout` when handling untrusted input.
+- **Hard CPU Evaluation Timeouts (`RegExpOptions.MatchTimeout`)**:
+  - Enforced periodically across all four engines (SIMD fast paths, Bytecode VM, Tier-1 IL, and Linear DFA/PikeVM) with zero overhead when infinite (`RegExp.InfiniteMatchTimeout`).
+  - A single deadline is shared across the full call for global operations (`Count`, `MatchAll`, `EnumerateMatches`, `Replace`, `Split`), throwing `RegExpMatchTimeoutException` if exceeded.
+- **Bounded Memory & Dynamic IL / Code-Heap Limits**:
+  - *Fixed-size caches (`RegExpCache`)*: Unique-pattern floods cannot cause unbounded heap or JIT code-heap growth. The Bytecode cache is a fixed direct-mapped table (`MaxSize`, default `1,024`) and the Tier-1 IL cache is a separate 4-way set-associative table (`IlMaxSize`, default `256`). Evicted IL artifacts are demoted cleanly back to Tier-0 Bytecode (without re-compile thrashing) so native JIT memory is freed for GC.
+  - *Zero dynamic IL option*: Set `DisableIlCompilation = true` (or use `RegExpOptions.NoIl` / `RegExpOptions.Untrusted`) to eliminate `DynamicMethod` emission entirely — matching NativeAOT (`!RuntimeFeature.IsDynamicCodeSupported`) behavior while keeping SIMD fast paths, the Bytecode VM, and Lazy DFA acceleration.
+  - *Expansion budgets*: `MaxIlExpandedNodes` (default `256`, `128` in `Untrusted`) and the Bytecode compiler's cumulative unroll budget (`128` nodes) prevent exponential compile-time and code-size blowup on nested fixed-count repeats like `(?:(?:a|b){8}){8}`; patterns exceeding the IL budget fall back cleanly to the Bytecode VM.
+- **Stack-Overflow & Input-Size Protections**:
+  - *Parser depth & stack probe*: `RegExpParser` caps nesting depth at `256` (across groups and nested `/v` character classes) and checks `RuntimeHelpers.TryEnsureSufficientExecutionStack()` on each recursive descent step, throwing a catchable `RegExpSyntaxException` instead of an uncatchable `StackOverflowException` (tested on constrained 256 KB stack threads).
+  - *Iterative execution*: Matching runs iteratively across all engines using a small stack-allocated backtrack buffer that spills to `ArrayPool<int>` on deep backtracking — matching never recurses on the native thread stack.
+  - *Pattern length cap*: `MaxPatternLength` rejects oversized patterns with `RegExpSyntaxException` before parsing begins.
+
+### Untrusted Pattern Preset (`RegExpOptions.Untrusted`)
+
+When compiling or evaluating user-supplied patterns, pass `RegExpOptions.Untrusted` (or a stricter custom `RegExpOptions`) and catch `RegExpSyntaxException` and `RegExpMatchTimeoutException`:
+
+| Control | `RegExpOptions.Default` | `RegExpOptions.Untrusted` |
+|---|---|---|
+| `DisableIlCompilation` | `false` | `true` (zero dynamic IL / JIT heap) |
+| `MatchTimeout` | `InfiniteMatchTimeout` | `1 second` |
+| `MaxPatternLength` | `0` (unlimited) | `10,000` chars |
+| `BacktrackBudget` (linear fallback) | `4,096` steps | `4,096` steps |
+| `MaxIlExpandedNodes` | `256` | `128` |
+| `UseCache` | `true` (bounded `1,024` / `256`) | `true` (bounded `1,024` / `256`) |
 
 ## Usage & Commands
 
