@@ -59,15 +59,17 @@ var custom = new RegExp(pattern, "g", new RegExpOptions
 
 ## Benchmark Summary (vs V8 14.6 / Node v26.14.0 on `.NET 11.0`)
 
-| Suite | V8 14.6 | Regine (`Exec/Test`) | Regine (`Span`) |
-|---|---:|---:|---:|
-| **A1. First Run — Cold Uncached** (52 KB corpus) | `1.00x` | **`4.61x`** faster | **`4.63x`** faster |
-| **A2. First Run — Cached Reuse** (52 KB corpus) | `1.00x` | **`2.73x`** faster | **`3.13x`** faster |
-| **B1. Repeated Run — Hot Search** (52 KB corpus) | `1.00x` | **`3.13x`** faster | **`3.89x`** faster |
-| **B2. Repeated Run — Hot Short-String Test** (~25 chars) | `1.00x` | **`1.04x`** faster | **`1.08x`** faster |
-| **B3. Repeated Run — Hot Global Match-All Count** (52 KB) | `1.00x` | **`3.94x`** faster | **`6.34x`** faster |
+Geometric mean latency across equivalent ECMAScript `RegExp` operations (`exec`/`test` vs `Exec`/`Test`; 13 non-ReDoS workloads, 9 for global match-all):
 
-*(Geometric mean across non-ReDoS workloads; on catastrophic ReDoS `(a+)+b`, linear fallback is >500,000x–1,380,000x faster than V8.)*
+| Scenario | V8 14.6 | Regine | Delta |
+|---|---:|---:|---:|
+| **Single-time usage (no-cache, cold run)** (`new RegExp` + `Exec`, 52 KB) | 74.43 µs | 17.50 µs | **4.25x** |
+| **Cached construction + match** (`new RegExp` cache hit + `Exec`, 52 KB) | 755.5 ns | 271.0 ns | **2.79x** |
+| **Repeated search** (reused `RegExp.Exec`, 52 KB) | 539.4 ns | 166.2 ns | **3.25x** |
+| **Repeated short-string test** (reused `RegExp.Test`, ~25 chars) | 44.4 ns | 41.0 ns | **1.08x** |
+| **Repeated global match-all** (reused `/g` `RegExp.Exec` loop, 52 KB) | 73.71 µs | 19.03 µs | **3.87x** |
+
+*(Higher `Delta` = faster than V8. On catastrophic ReDoS `(a+)+b` against 28 chars, Regine's linear fallback runs in `22.6 µs` cold / `7.1 µs` hot vs `~9.8 s` in V8 — >439,000x faster.)*
 
 ## Usage & Commands
 
