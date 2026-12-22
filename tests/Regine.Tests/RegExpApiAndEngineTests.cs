@@ -7,10 +7,12 @@ namespace Regine.Tests;
 [Collection("RegExpCache")]
 public class RegExpApiAndEngineTests
 {
-    [Fact]
-    public void GlobalAndStickyLastIndexSemantics()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void GlobalAndStickyLastIndexSemantics(string mode)
     {
-        var reG = new RegExp("\\d+", "g");
+        var opts = TestExecutionModes.GetOptions(mode);
+        var reG = new RegExp("\\d+", "g", opts);
         var m1 = reG.Exec("a12b345c6");
         Assert.NotNull(m1);
         Assert.Equal("12", m1.Value);
@@ -29,7 +31,7 @@ public class RegExpApiAndEngineTests
         Assert.Null(reG.Exec("a12b345c6"));
         Assert.Equal(0, reG.LastIndex);
 
-        var reY = new RegExp("\\d+", "y");
+        var reY = new RegExp("\\d+", "y", opts);
         Assert.False(reY.Test("a12"));
         Assert.Equal(0, reY.LastIndex);
         reY.LastIndex = 1;
@@ -44,31 +46,70 @@ public class RegExpApiAndEngineTests
     {
         RegExpCache.Clear();
         var re = new RegExp("(\\d{4})-(\\d{2})-(\\d{2})");
+        Assert.False(re.IsMicroJitCompiled);
         Assert.False(re.IsTier1Compiled);
 
         // First 2 runs use Tier-0 bytecode VM
         Assert.True(re.IsMatch("2026-12-13"));
+        Assert.False(re.IsMicroJitCompiled);
         Assert.False(re.IsTier1Compiled);
         Assert.True(re.IsMatch("2026-12-13"));
+        Assert.False(re.IsMicroJitCompiled);
         Assert.False(re.IsTier1Compiled);
 
-        // 3rd run triggers automatic Tier-1 DynamicMethod IL compilation!
+        // 3rd run (> TierUpThreshold=2) promotes to Tier-1 MicroJit (or directly to IL if MicroJit unsupported)
         Assert.True(re.IsMatch("2026-12-13"));
-        Assert.True(re.IsTier1Compiled);
+        if (RegExp.IsMicroJitSupported)
+        {
+            Assert.True(re.IsMicroJitCompiled);
+            Assert.False(re.IsTier1Compiled);
 
-        // Verify Tier-1 produces identical captures
-        var m = re.Exec("Date: 2026-12-13!");
-        Assert.NotNull(m);
-        Assert.Equal("2026", m[1].Value);
-        Assert.Equal("12", m[2].Value);
-        Assert.Equal("13", m[3].Value);
+            // Verify Tier-1 MicroJit produces identical captures
+            var m1 = re.Exec("Date: 2026-12-13!");
+            Assert.NotNull(m1);
+            Assert.Equal("2026", m1[1].Value);
+            Assert.Equal("12", m1[2].Value);
+            Assert.Equal("13", m1[3].Value);
+
+            // Calls up to IlTierUpThreshold (32) stay on Tier-1 MicroJit
+            for (int call = 5; call <= RegExpOptions.DefaultIlTierUpThreshold; call++)
+                Assert.True(re.IsMatch("2026-12-13"));
+            Assert.True(re.IsMicroJitCompiled);
+            Assert.False(re.IsTier1Compiled);
+
+            // Call 33 (> IlTierUpThreshold) promotes to Tier-2 DynamicMethod IL and releases Tier-1 MicroJit!
+            Assert.True(re.IsMatch("2026-12-13"));
+            Assert.True(re.IsTier1Compiled);
+            Assert.False(re.IsMicroJitCompiled);
+        }
+        else
+        {
+            Assert.True(re.IsTier1Compiled);
+        }
+
+        // Verify Tier-2 IL produces identical captures
+        var m2 = re.Exec("Date: 2026-12-13!");
+        Assert.NotNull(m2);
+        Assert.Equal("2026", m2[1].Value);
+        Assert.Equal("12", m2[2].Value);
+        Assert.Equal("13", m2[3].Value);
+
+        // A MicroJit-ineligible pattern (/u) skips Tier-1 MicroJit and promotes directly to IL at call 3
+        var reUnicode = new RegExp("(\\d{4})-(\\d{2})-(\\d{2})", "u");
+        Assert.True(reUnicode.IsMatch("2026-12-13"));
+        Assert.True(reUnicode.IsMatch("2026-12-13"));
+        Assert.False(reUnicode.IsTier1Compiled);
+        Assert.True(reUnicode.IsMatch("2026-12-13"));
+        Assert.False(reUnicode.IsMicroJitCompiled);
+        Assert.True(reUnicode.IsTier1Compiled);
     }
 
-    [Fact]
-    public void RedosCatastrophicBacktrackingFallsBackToLinearEngine()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void RedosCatastrophicBacktrackingFallsBackToLinearEngine(string mode)
     {
-        // Classic exponential ReDoS pattern (a+)+b against 35 'a's + 'c' (would take 2^35 steps in naive backtracker!)
-        var re = new RegExp("(a+)+b");
+        // Classic exponential ReDoS pattern (a+)+b against 40 'a's + 'c' (would take 2^40 steps in naive backtracker!)
+        var re = new RegExp("(a+)+b", "", TestExecutionModes.GetOptions(mode));
         string evil = new string('a', 40) + "c";
 
         var sw = Stopwatch.StartNew();
@@ -76,7 +117,7 @@ public class RegExpApiAndEngineTests
         sw.Stop();
 
         Assert.False(matched);
-        Assert.True(sw.ElapsedMilliseconds < 2000, $"ReDoS fallback took too long: {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"[{mode}] ReDoS fallback took too long: {sw.ElapsedMilliseconds}ms");
 
         // Also test matching case with captures!
         string good = new string('a', 40) + "b";
@@ -85,10 +126,12 @@ public class RegExpApiAndEngineTests
         Assert.Equal(good, m.Value);
     }
 
-    [Fact]
-    public void ReplaceSplitCountAndZeroAllocEnumerateMatches()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void ReplaceSplitCountAndZeroAllocEnumerateMatches(string mode)
     {
-        var re = new RegExp("(?<k>\\w+)=(?<v>\\d+)", "g");
+        var opts = TestExecutionModes.GetOptions(mode);
+        var re = new RegExp("(?<k>\\w+)=(?<v>\\d+)", "g", opts);
         string input = "a=1, b=22, c=333";
 
         Assert.Equal(3, re.Count(input));
@@ -101,7 +144,7 @@ public class RegExpApiAndEngineTests
         }
         Assert.Equal(["a=1", "b=22", "c=333"], spans);
 
-        var splitRe = new RegExp("\\s*(,)\\s*");
+        var splitRe = new RegExp("\\s*(,)\\s*", "", opts);
         Assert.Equal(["a", ",", "b", ",", "c"], splitRe.Split("a , b,  c"));
     }
 
@@ -110,11 +153,23 @@ public class RegExpApiAndEngineTests
     {
         RegExpCache.Clear();
         var r1 = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})");
-        // Warm up r1 to Tier-1
+        // Warm up r1 to Tier-1 MicroJit
         for (int i = 0; i < 4; i++) r1.IsMatch("cache_reuse_2026-12-13");
-        Assert.True(r1.IsTier1Compiled);
+        if (RegExp.IsMicroJitSupported)
+        {
+            Assert.True(r1.IsMicroJitCompiled);
+            Assert.False(r1.IsTier1Compiled);
+            var rMjReuse = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})");
+            Assert.True(rMjReuse.IsMicroJitCompiled);
+        }
 
-        // Constructing same pattern via `new RegExp` automatically reuses cached Tier-1 compiled delegate!
+        // Warm up past IlTierUpThreshold to Tier-2 DynamicMethod IL
+        for (int i = 0; i <= RegExpOptions.DefaultIlTierUpThreshold; i++)
+            r1.IsMatch("cache_reuse_2026-12-13");
+        Assert.True(r1.IsTier1Compiled);
+        Assert.False(r1.IsMicroJitCompiled);
+
+        // Constructing same pattern via `new RegExp` automatically reuses cached Tier-2 IL delegate!
         var r2 = new RegExp(@"cache_reuse_(\d{4})-(\d{2})-(\d{2})");
         Assert.True(r2.IsTier1Compiled);
         Assert.True(r2.IsMatch("cache_reuse_2026-12-13"));
@@ -133,7 +188,7 @@ public class RegExpApiAndEngineTests
         Assert.Equal(["a", "b", "c"], RegExp.Split("a , b,  c", @"\s*,\s*"));
 
         // Static one-shot IsMatch allocates 0 bytes on warm cache hit!
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < RegExpOptions.DefaultIlTierUpThreshold + 4; i++)
             _ = RegExp.IsMatch("2026-12-13".AsSpan(), @"(\d{4})-(\d{2})-(\d{2})");
 #if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
@@ -145,10 +200,11 @@ public class RegExpApiAndEngineTests
 #endif
     }
 
-    [Fact]
-    public void InnerLiteralPrefilterHandlesNonMatchingLongPrefixWithoutQuadraticBlowup()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void InnerLiteralPrefilterHandlesNonMatchingLongPrefixWithoutQuadraticBlowup(string mode)
     {
-        var re = new RegExp("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}");
+        var re = new RegExp("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}", "", TestExecutionModes.GetOptions(mode));
         _ = re.Exec("a@b.cd"); // Warm up JIT before timing!
         string text = new string('a', 50_000) + "@nope " + "user@domain.com";
 
@@ -158,38 +214,41 @@ public class RegExpApiAndEngineTests
 
         Assert.NotNull(m);
         Assert.Equal("user@domain.com", m.Value);
-        Assert.True(sw.ElapsedMilliseconds < 1000, $"Took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"[{mode}] Took {sw.ElapsedMilliseconds}ms");
     }
 
-    [Fact]
-    public void ZeroHeapAllocationsOnHotSpanApis()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void ZeroHeapAllocationsOnHotSpanApis(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
         var patterns = new[]
         {
-            new RegExp("Sherlock Holmes"),
-            new RegExp("sherlock holmes", "i"),
-            new RegExp("Sherlock", "ui"),
-            new RegExp("Sherlock|Holmes|Watson"),
-            new RegExp("Sherlock|Holmes|Watson", "ui"),
-            new RegExp("(\\d{4})-(\\d{2})-(\\d{2})"),
-            new RegExp("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"),
-            new RegExp("\"([^\"\\\\]|\\\\.)*\""),
-            new RegExp("(?<=\\$)\\d+(?:\\.\\d{2})?"),
-            new RegExp("\\b\\w+\\b"),
-            new RegExp("\\p{L}", "gu"),
-            new RegExp(".*", "gu"),
-            new RegExp("[^\\n]*", "gu"),
-            new RegExp("\\w+\\s+Holmes", "gu"),
-            new RegExp("[a-zA-Z]+ing", "gu"),
+            new RegExp("Sherlock Holmes", "", opts),
+            new RegExp("sherlock holmes", "i", opts),
+            new RegExp("Sherlock", "ui", opts),
+            new RegExp("Sherlock|Holmes|Watson", "", opts),
+            new RegExp("Sherlock|Holmes|Watson", "ui", opts),
+            new RegExp("(\\d{4})-(\\d{2})-(\\d{2})", "", opts),
+            new RegExp("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}", "", opts),
+            new RegExp("\"([^\"\\\\]|\\\\.)*\"", "", opts),
+            new RegExp("(?<=\\$)\\d+(?:\\.\\d{2})?", "", opts),
+            new RegExp("\\b\\w+\\b", "", opts),
+            new RegExp("\\p{L}", "gu", opts),
+            new RegExp(".*", "gu", opts),
+            new RegExp("[^\\n]*", "gu", opts),
+            new RegExp("\\w+\\s+Holmes", "gu", opts),
+            new RegExp("[a-zA-Z]+ing", "gu", opts),
         };
 
         string sample = "2026-12-13 Sherlock Holmes paid $149.95 to alice@example.com \"ORD-42\" walking";
         ReadOnlySpan<char> span = sample.AsSpan();
 
-        // Warm up to Tier-1 JIT + lazy SearchValues
+        // Warm up past both MicroJit and IL tier-up thresholds + lazy SearchValues + LazyDFA states
+        int warmup = mode == "AutoTierUp" ? RegExpOptions.DefaultIlTierUpThreshold + 4 : 6;
         foreach (var re in patterns)
         {
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < warmup; i++)
             {
                 _ = re.IsMatch(span);
                 _ = re.TryMatch(span, out _);
@@ -222,25 +281,34 @@ public class RegExpApiAndEngineTests
     {
         var defaultOpts = new RegExpOptions();
         Assert.True(defaultOpts.UseCache);
+        Assert.Equal(RegExpOptions.DefaultTierUpThreshold, defaultOpts.TierUpThreshold);
+        Assert.Equal(RegExpOptions.DefaultIlTierUpThreshold, defaultOpts.IlTierUpThreshold);
+        Assert.False(defaultOpts.DisableIlCompilation);
+        Assert.False(defaultOpts.DisableMicroJitCompilation);
 
         var opts = new RegExpOptions { UseCache = false };
         Assert.Equal(RegExpExecutionMode.AutoTierUp, opts.ExecutionMode);
         Assert.Equal(2, opts.TierUpThreshold);
+        Assert.Equal(32, opts.IlTierUpThreshold);
         Assert.True(opts.BacktrackBudget > 0);
         Assert.False(opts.UseCache);
 
-        // Even default(RegExpOptions) must normalize safely to AutoTierUp with TierUpThreshold=2 and UseCache=true
+        // Even default(RegExpOptions) must normalize safely to AutoTierUp with TierUpThreshold=2, IlTierUpThreshold=32, and UseCache=true
         RegExpCache.Clear();
         var re = new RegExp(@"defstruct_(\d+)-(\d+)", "", default(RegExpOptions));
+        Assert.False(re.IsMicroJitCompiled);
         Assert.False(re.IsTier1Compiled);
         Assert.True(re.IsMatch("defstruct_12-34"));
-        Assert.False(re.IsTier1Compiled); // Call 1 stays on Tier-0!
+        Assert.False(re.IsMicroJitCompiled); // Call 1 stays on Tier-0!
+        Assert.False(re.IsTier1Compiled);
         Assert.Equal(1, RegExpCache.Count);
     }
 
-    [Fact]
-    public void UnicodeModePathologicalReDoSStaysLinear()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void UnicodeModePathologicalReDoSStaysLinear(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
         var cases = new (string Pattern, string Input)[]
         {
             (@"^(a|aa)+$", new string('a', 30) + "b"),
@@ -257,40 +325,46 @@ public class RegExpApiAndEngineTests
         {
             foreach (var (pat, inp) in cases)
             {
-                var re = new RegExp(pat, flags);
+                var re = new RegExp(pat, flags, opts);
                 Assert.False(re.IsMatch(inp));
                 Assert.Null(re.Exec(inp));
             }
         }
-        Assert.True(sw.ElapsedMilliseconds < 2000, $"Pathological suite took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"[{mode}] Pathological suite took {sw.ElapsedMilliseconds}ms");
     }
 
-    [Fact]
-    public void UnicodeIgnoreCaseAndNonAsciiTeddySemantics()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void UnicodeIgnoreCaseAndNonAsciiTeddySemantics(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
+
         // /ui Kelvin sign U+212A ('K') and Long S U+017F ('s') must match accurately
-        var shUi = new RegExp("Sherlock", "ui");
+        var shUi = new RegExp("Sherlock", "ui", opts);
         Assert.True(shUi.IsMatch("SHERLOCK"));
         Assert.True(shUi.IsMatch("\u017Fherloc\u212A"));
         Assert.Equal(2, shUi.Count("Sherlock and \u017Fherloc\u212A"));
 
-        var altUi = new RegExp("Sherlock|Holmes|Watson|Irene|Adler|John|Baker", "gui");
+        var altUi = new RegExp("Sherlock|Holmes|Watson|Irene|Adler|John|Baker", "gui", opts);
         Assert.Equal(3, altUi.Count("ba\u212Aer met \u017Fherlock and holme\u017F"));
 
         // Russian Cyrillic (including 4-fold Cyrillic 'т' U+0442 / U+0422 / U+1C84 / U+1C85)
-        var ruAlt = new RegExp("Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти", "gui");
+        var ruAlt = new RegExp("Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти", "gui", opts);
         Assert.Equal(2, ruAlt.Count("шерлок холмс и ИНСПЕКТОР ЛЕСТРЕЙД"));
 
         // Chinese CJK multi-literal
-        var zhAlt = new RegExp("夏洛克·福尔摩斯|约翰华生|阿德勒|雷斯垂德|莫里亚蒂教授", "gu");
+        var zhAlt = new RegExp("夏洛克·福尔摩斯|约翰华生|阿德勒|雷斯垂德|莫里亚蒂教授", "gu", opts);
         Assert.Equal(2, zhAlt.Count("故事关于夏洛克·福尔摩斯和莫里亚蒂教授。"));
     }
 
-    [Fact]
-    public void UnicodeBoundedInnerAnchorsWildcardsAndPropertiesMatchExactSemantics()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void UnicodeBoundedInnerAnchorsWildcardsAndPropertiesMatchExactSemantics(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
+
         // Surrogate-aware exact code-point walkback: [a-q][^u-z]{13}x with an astral emoji inside!
-        var cp13 = new RegExp(@"[a-q][^u-z]{13}x", "gu");
+        var cp13 = new RegExp(@"[a-q][^u-z]{13}x", "gu", opts);
         string astralText = "a123456\U0001F600890123x"; // 'a' + 6 + 1(emoji=2 UTF-16) + 6 = 13 code points + 'x'!
         Assert.Equal(1, cp13.Count(astralText));
         Assert.True(cp13.TryMatch(astralText, out var mCp));
@@ -298,29 +372,29 @@ public class RegExpApiAndEngineTests
         Assert.Equal(astralText.Length, mCp.Length);
 
         // Wildcard Count semantics matching ECMA-262
-        Assert.Equal(7, new RegExp(@"[^\n]*", "gu").Count("ab\ncd\n\nef"));
-        Assert.Equal(2, new RegExp(@".*", "gus").Count("abc\ndef"));
-        Assert.Equal(1, new RegExp(@".*", "gus").Count(""));
-        Assert.Equal(5, new RegExp(@".*", "gu").Count("ab\r\ncd"));
+        Assert.Equal(7, new RegExp(@"[^\n]*", "gu", opts).Count("ab\ncd\n\nef"));
+        Assert.Equal(2, new RegExp(@".*", "gus", opts).Count("abc\ndef"));
+        Assert.Equal(1, new RegExp(@".*", "gus", opts).Count(""));
+        Assert.Equal(5, new RegExp(@".*", "gu", opts).Count("ab\r\ncd"));
 
         // Single-codepoint Unicode properties with astral code points (U+1D434 = Mathematical Italic Capital A = \p{Lu} & \p{L})
         string mix = "Ab1\U0001D434+";
-        Assert.Equal(3, new RegExp(@"\p{L}", "gu").Count(mix));
-        Assert.Equal(2, new RegExp(@"\p{Lu}", "gu").Count(mix));
-        Assert.Equal(1, new RegExp(@"\p{Ll}", "gu").Count(mix));
-        Assert.Equal(1, new RegExp(@"\p{Sm}", "gu").Count(mix));
+        Assert.Equal(3, new RegExp(@"\p{L}", "gu", opts).Count(mix));
+        Assert.Equal(2, new RegExp(@"\p{Lu}", "gu", opts).Count(mix));
+        Assert.Equal(1, new RegExp(@"\p{Ll}", "gu", opts).Count(mix));
+        Assert.Equal(1, new RegExp(@"\p{Sm}", "gu", opts).Count(mix));
 
         // 2-stage inner literal, bounded inner multi-literal, trailing \b, and greedy LastIndexOf
-        Assert.Equal(1, new RegExp(@"\w+\s+Holmes", "gu").Count("Mr Sherlock   Holmes!"));
-        Assert.Equal(2, new RegExp(@"[a-zA-Z]+ing", "gu").Count("walking and runninging"));
-        Assert.Equal(4, new RegExp(@"\b\w+n\b", "gu").Count("a man in London ran"));
-        Assert.Equal(2, new RegExp(@".{0,2}(Tom|Sawyer|Huckleberry|Finn)", "gu").Count("xxTom and yyFinn"));
-        Assert.Equal(2, new RegExp(@"([A-Za-z]awyer|[A-Za-z]inn)\s", "gu").Count("Sawyer and Finn "));
-        Assert.True(new RegExp(@"a.*a", "u").TryMatch("xxa123a456a78", out var mA));
+        Assert.Equal(1, new RegExp(@"\w+\s+Holmes", "gu", opts).Count("Mr Sherlock   Holmes!"));
+        Assert.Equal(2, new RegExp(@"[a-zA-Z]+ing", "gu", opts).Count("walking and runninging"));
+        Assert.Equal(4, new RegExp(@"\b\w+n\b", "gu", opts).Count("a man in London ran"));
+        Assert.Equal(2, new RegExp(@".{0,2}(Tom|Sawyer|Huckleberry|Finn)", "gu", opts).Count("xxTom and yyFinn"));
+        Assert.Equal(2, new RegExp(@"([A-Za-z]awyer|[A-Za-z]inn)\s", "gu", opts).Count("Sawyer and Finn "));
+        Assert.True(new RegExp(@"a.*a", "u", opts).TryMatch("xxa123a456a78", out var mA));
         Assert.Equal("a123a456a", "xxa123a456a78".Substring(mA.Index, mA.Length));
 
         // Boost anchored email (IL-ineligible -> LazyDfa IsMatch)
-        var boostEmail = new RegExp(@"^([a-zA-Z0-9_\-\.]+)@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.)|(([a-zA-Z0-9\-]+\.)+))([a-zA-Z]{2,4}|[0-9]{1,3})(\]?)$", "u");
+        var boostEmail = new RegExp(@"^([a-zA-Z0-9_\-\.]+)@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.)|(([a-zA-Z0-9\-]+\.)+))([a-zA-Z]{2,4}|[0-9]{1,3})(\]?)$", "u", opts);
         for (int i = 0; i < 6; i++)
         {
             Assert.True(boostEmail.IsMatch("john@johnmaddock.co.uk"));
@@ -336,7 +410,8 @@ public class RegExpApiAndEngineTests
         Assert.True(jsonWithIl.IsTier1Compiled);
         Assert.Equal("\"a\\\"b\"", jsonWithIl.Exec("x \"a\\\"b\" y")?.Value);
 
-        // 2. Simulate NativeAOT (!RuntimeFeature.IsDynamicCodeSupported): neither AutoTierUp nor Compiled may emit IL
+        // 2. Simulate NativeAOT (!RuntimeFeature.IsDynamicCodeSupported): neither AutoTierUp nor Compiled may emit IL,
+        //    and eligible BMP patterns automatically accelerate via Tier-1 MicroJit!
         CompiledRegExpCore.DisableDynamicCodeForTesting = true;
         try
         {
@@ -396,8 +471,16 @@ public class RegExpApiAndEngineTests
             Assert.True(stickyNoIl.TryMatch("tok1 tok2 ".AsSpan(), out var sm2, 5));
             Assert.Equal(5, sm2.Index);
 
-            // Warm then verify 0 heap allocations on No-IL hot Span APIs
-            for (int i = 0; i < 6; i++) { dateNoIl.IsMatch("2026-12-13"); dateNoIl.Count("2026-12-13 2027-01-01"); }
+            // Warm then verify MicroJit auto-acceleration + 0 heap allocations on No-IL hot Span APIs
+            for (int i = 0; i < 6; i++)
+            {
+                dateNoIl.IsMatch("2026-12-13");
+                dateNoIl.Count("2026-12-13 2027-01-01");
+                stickyNoIl.TryMatch("tok1 tok2 ".AsSpan(), out _);
+            }
+            if (RegExp.IsMicroJitSupported)
+                Assert.True(dateNoIl.IsMicroJitCompiled);
+            Assert.False(dateNoIl.IsTier1Compiled);
 #if !NETFRAMEWORK
             long before = GC.GetAllocatedBytesForCurrentThread();
 #endif
@@ -436,7 +519,10 @@ public class RegExpApiAndEngineTests
         {
             new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, MatchTimeout = timeout, BacktrackBudget = 0 },
             new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, MatchTimeout = timeout, BacktrackBudget = 4096 },
+            new RegExpOptions { ExecutionMode = RegExpExecutionMode.MicroJit, MatchTimeout = timeout, BacktrackBudget = 0 },
+            new RegExpOptions { ExecutionMode = RegExpExecutionMode.MicroJit, MatchTimeout = timeout, BacktrackBudget = 4096 },
             new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, MatchTimeout = timeout, BacktrackBudget = 0 },
+            new RegExpOptions { ExecutionMode = RegExpExecutionMode.AutoTierUp, MatchTimeout = timeout, BacktrackBudget = 4096 },
             new RegExpOptions { DisableIlCompilation = true, MatchTimeout = timeout, BacktrackBudget = 4096 },
         })
         {
@@ -449,16 +535,19 @@ public class RegExpApiAndEngineTests
             Assert.True(sw.ElapsedMilliseconds < 2000, $"Timeout took too long: {sw.ElapsedMilliseconds}ms");
         }
 
-        // 3. Global operations (Count / Replace / MatchAll / Split / EnumerateMatches) share one total deadline
-        var globalRe = new RegExp(@"^(a+)+\1b$", "g", new RegExpOptions { MatchTimeout = TimeSpan.FromMilliseconds(15) });
-        Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Count(evilInput));
-        Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Replace(evilInput, "x"));
-        Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.MatchAll(evilInput));
-        Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Split(evilInput));
-        Assert.Throws<RegExpMatchTimeoutException>(() =>
+        // 3. Global operations (Count / Replace / MatchAll / Split / EnumerateMatches) share one total deadline across all modes
+        foreach (string mode in TestExecutionModes.AllModeList)
         {
-            foreach (var _ in globalRe.EnumerateMatches(evilInput)) { }
-        });
+            var globalRe = new RegExp(@"^(a+)+\1b$", "g", TestExecutionModes.GetOptions(mode) with { MatchTimeout = TimeSpan.FromMilliseconds(15) });
+            Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Count(evilInput));
+            Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Replace(evilInput, "x"));
+            Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.MatchAll(evilInput));
+            Assert.Throws<RegExpMatchTimeoutException>(() => globalRe.Split(evilInput));
+            Assert.Throws<RegExpMatchTimeoutException>(() =>
+            {
+                foreach (var _ in globalRe.EnumerateMatches(evilInput)) { }
+            });
+        }
 
         // 4. LinearEngine (both PikeVM TryMatch and LazyDfa IsMatch) respects timeout on large inputs
         string hugeA = new string('a', 2_000_000);
@@ -470,9 +559,12 @@ public class RegExpApiAndEngineTests
         Assert.Throws<RegExpMatchTimeoutException>(() => linRe.TryMatch(hugeA.AsSpan(), out _));
         Assert.Throws<RegExpMatchTimeoutException>(() => linRe.IsMatch(hugeA.AsSpan()));
 
-        // 5. Fast match with generous timeout succeeds cleanly
-        var fastRe = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "g", TimeSpan.FromSeconds(2));
-        Assert.Equal(2, fastRe.Count("2026-12-13 and 2027-01-01"));
+        // 5. Fast match with generous timeout succeeds cleanly across all modes
+        foreach (string mode in TestExecutionModes.AllModeList)
+        {
+            var fastRe = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "g", TestExecutionModes.GetOptions(mode) with { MatchTimeout = TimeSpan.FromSeconds(2) });
+            Assert.Equal(2, fastRe.Count("2026-12-13 and 2027-01-01"));
+        }
 
         // 6. Different MatchTimeouts share the exact same cached CompiledRegExpCore
         RegExpCache.Clear();
@@ -491,10 +583,12 @@ public class RegExpApiAndEngineTests
     {
         int origBcMax = RegExpCache.MaxSize;
         int origIlMax = RegExpCache.IlMaxSize;
+        int origMjMax = RegExpCache.MicroJitMaxSize;
         try
         {
             RegExpCache.MaxSize = 64;
             RegExpCache.IlMaxSize = 4;
+            RegExpCache.MicroJitMaxSize = 4;
             RegExpCache.Clear();
 
             // Compile 20 distinct Tier-1 IL-eligible patterns into the bounded caches
@@ -535,6 +629,25 @@ public class RegExpApiAndEngineTests
             Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
 #endif
 
+            // MicroJit cache strictly caps live MicroJit native modules at MicroJitMaxSize (4)!
+            if (RegExp.IsMicroJitSupported)
+            {
+                RegExpCache.Clear();
+                var mjList = new List<RegExp>(20);
+                for (int i = 0; i < 20; i++)
+                {
+                    var re = new RegExp($@"mjtok{i}_(\d{{2}})-(\d{{2}})", "", RegExpOptions.MicroJit);
+                    Assert.True(re.IsMatch($"xx mjtok{i}_12-34 yy"));
+                    mjList.Add(re);
+                }
+                Assert.True(RegExpCache.MicroJitCount <= 4, $"Expected MicroJitCount <= 4, got {RegExpCache.MicroJitCount}");
+                int liveMjCount = mjList.Count(r => r.IsMicroJitCompiled);
+                Assert.True(liveMjCount <= 4, $"Expected at most 4 live MicroJit cores, got {liveMjCount}");
+                Assert.True(liveMjCount >= 1);
+                for (int i = 0; i < 20; i++)
+                    Assert.Equal("56", mjList[i].Exec($"xx mjtok{i}_56-78 yy")?[1].Value);
+            }
+
             // IL cache survives Bytecode cache clear and reuses existing compiled IL artifact!
             RegExpCache.Clear();
             var reA = new RegExp(@"reuse_il_(\d+)", "", RegExpOptions.Compiled);
@@ -554,9 +667,10 @@ public class RegExpApiAndEngineTests
             Assert.Equal(1, RegExpCache.Count);
             Assert.Equal("reuse_il_99", reA2.Exec("reuse_il_99")?.Value);
 
-            // Concurrent multi-threaded stress test over tiny colliding direct-mapped caches
+            // Concurrent multi-threaded stress test over tiny colliding direct-mapped caches (3-tier AutoTierUp!)
             RegExpCache.MaxSize = 16;
             RegExpCache.IlMaxSize = 8;
+            RegExpCache.MicroJitMaxSize = 8;
             RegExpCache.Clear();
             Parallel.For(0, 8, t =>
             {
@@ -573,12 +687,14 @@ public class RegExpApiAndEngineTests
             });
             Assert.True(RegExpCache.Count <= 16);
             Assert.True(RegExpCache.IlCount <= 8);
+            Assert.True(RegExpCache.MicroJitCount <= 8);
         }
         finally
         {
             RegExpCache.Clear();
             RegExpCache.MaxSize = origBcMax;
             RegExpCache.IlMaxSize = origIlMax;
+            RegExpCache.MicroJitMaxSize = origMjMax;
         }
     }
 
@@ -616,22 +732,40 @@ public class RegExpApiAndEngineTests
     [Fact]
     public void DisableIlCompilationMaxPatternLengthAndUntrustedOptionsWork()
     {
-        // 1. DisableIlCompilation prevents IL even when ExecutionMode = Compiled
+        // 1. DisableIlCompilation prevents IL even when ExecutionMode = Compiled (and falls back to MicroJit if enabled!)
         var noIlComp = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "g", new RegExpOptions
         {
             ExecutionMode = RegExpExecutionMode.Compiled,
             DisableIlCompilation = true,
+            UseCache = false,
         });
         Assert.True(noIlComp.DisableIlCompilation);
+        Assert.False(noIlComp.DisableMicroJitCompilation);
         Assert.False(noIlComp.IsTier1Compiled);
+        if (RegExp.IsMicroJitSupported)
+            Assert.True(noIlComp.IsMicroJitCompiled);
         for (int i = 0; i < 6; i++) Assert.True(noIlComp.IsMatch("Date: 2026-12-13"));
         Assert.False(noIlComp.IsTier1Compiled);
         Assert.Equal(2, noIlComp.Count("2026-12-13 and 2027-01-01"));
 
-        // 2. RegExpOptions.NoIl preset: zero IL, zero heap allocation on hot Span APIs
-        var noIlPreset = new RegExp(@"id-(\d+)", "g", RegExpOptions.NoIl);
+        // 2. DisableMicroJitCompilation opts out of MicroJit even under ExecutionMode = MicroJit or AutoTierUp
+        var noMj = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "g", new RegExpOptions
+        {
+            ExecutionMode = RegExpExecutionMode.MicroJit,
+            DisableMicroJitCompilation = true,
+            UseCache = false,
+        });
+        Assert.True(noMj.DisableMicroJitCompilation);
+        Assert.False(noMj.IsMicroJitCompiled);
+        Assert.False(noMj.IsTier1Compiled);
+        Assert.Equal(2, noMj.Count("2026-12-13 and 2027-01-01"));
+
+        // 3. RegExpOptions.NoIl preset: zero IL, auto-accelerates with MicroJit, zero heap allocation on hot Span APIs
+        var noIlPreset = new RegExp(@"id-(\d+)", "g", RegExpOptions.NoIl with { UseCache = false });
         for (int i = 0; i < 6; i++) { noIlPreset.IsMatch("id-1"); noIlPreset.Count("id-1 id-2"); }
         Assert.False(noIlPreset.IsTier1Compiled);
+        if (RegExp.IsMicroJitSupported)
+            Assert.True(noIlPreset.IsMicroJitCompiled);
 #if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
 #endif
@@ -644,42 +778,41 @@ public class RegExpApiAndEngineTests
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 #endif
 
-        // 3. MaxPatternLength rejects oversized patterns before parsing
+        // 4. MaxPatternLength rejects oversized patterns before parsing
         var capOpts = new RegExpOptions { MaxPatternLength = 16 };
         Assert.Throws<RegExpSyntaxException>(() => new RegExp(new string('a', 17), "", capOpts));
         var okRe = new RegExp(new string('a', 16), "", capOpts);
         Assert.True(okRe.IsMatch(new string('a', 16)));
 
-        // 4. RegExpOptions.Untrusted preset defaults
+        // 5. RegExpOptions.Untrusted preset disables BOTH IL and MicroJit compilation
         var untrusted = new RegExp(@"(\d{4})-(\d{2})-(\d{2})", "", RegExpOptions.Untrusted);
         Assert.True(untrusted.DisableIlCompilation);
-        Assert.False(untrusted.IsTier1Compiled);
+        Assert.True(untrusted.DisableMicroJitCompilation);
         Assert.Equal(TimeSpan.FromSeconds(1), untrusted.MatchTimeout);
-        Assert.True(untrusted.IsMatch("2026-12-13"));
+        for (int i = 0; i < 6; i++) Assert.True(untrusted.IsMatch("2026-12-13"));
+        Assert.False(untrusted.IsTier1Compiled);
+        Assert.False(untrusted.IsMicroJitCompiled);
         Assert.Throws<RegExpSyntaxException>(() => new RegExp(new string('a', 10_001), "", RegExpOptions.Untrusted));
     }
 
-    [Fact]
-    public void RegExpEscapeMatchesEs2025()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void RegExpEscapeMatchesEs2025(string mode)
     {
         string escaped = RegExp.Escape("a.b+c*(d)[e]?$^\\/|");
-        var re = new RegExp(escaped, "u");
+        var re = new RegExp(escaped, "u", TestExecutionModes.GetOptions(mode));
         Assert.True(re.IsMatch("a.b+c*(d)[e]?$^\\/|"));
         Assert.False(re.IsMatch("axb+c"));
         Assert.StartsWith("\\x61", escaped);
     }
 
-    [Fact]
-    public void EscapedAndRawLoneSurrogatesRemainSeparateInUnicodeModes()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void EscapedAndRawLoneSurrogatesRemainSeparateInUnicodeModes(string mode)
     {
         const string frog = "\U0001F438"; // \uD83D\uDC38
         const string xFrog = "x\U0001F438";
-        var modes = new[]
-        {
-            new RegExpOptions { UseCache = false },
-            new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false },
-            new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false },
-        };
+        var opts = TestExecutionModes.GetOptions(mode);
 
         // Mixed escaped+raw, raw+escaped, and \u{...} lone surrogates MUST NOT pair in /u or /v modes
         string[] nonPairingPatterns =
@@ -694,63 +827,62 @@ public class RegExpApiAndEngineTests
             "\\uD83D\\u{DC38}",
         ];
 
-        foreach (var opts in modes)
+        foreach (string flag in new[] { "u", "v" })
         {
-            foreach (string flag in new[] { "u", "v" })
+            foreach (string pat in nonPairingPatterns)
             {
-                foreach (string pat in nonPairingPatterns)
-                {
-                    var re = new RegExp(pat, flag, opts);
-                    Assert.Null(re.Exec(frog));
-                    Assert.False(re.IsMatch(frog));
-                }
-
-                // Preceded by plain literal 'x'
-                var xRe = new RegExp("x\\uD83D\uDC38", flag, opts);
-                Assert.Null(xRe.Exec(xFrog));
-                Assert.False(xRe.IsMatch(xFrog));
-
-                // Alternation still matches second branch
-                var altRe = new RegExp("\\uD83D\uDC38|zz", flag, opts);
-                Assert.Equal("zz", altRe.Exec("zz")?.Value);
-
-                // Raw surrogate pair and double \uXXXX escape DO form a surrogate pair matching frog
-                Assert.Equal(frog, new RegExp("\uD83D\uDC38", flag, opts).Exec(frog)?.Value);
-                Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", flag, opts).Exec(frog)?.Value);
-
-                // Quantified mixed lone surrogates
-                var q1 = new RegExp("\\uD83D\uDC38?", flag, opts);
-                Assert.Null(q1.Exec(frog));
-                Assert.Equal("\uD83D", q1.Exec("\uD83D")?.Value);
-                Assert.Equal("\uD83D", q1.Exec("\uD83Dx")?.Value);
-
-                var q2 = new RegExp("\uD83D\\uDC38?", flag, opts);
-                Assert.Null(q2.Exec(frog));
-                Assert.Equal("\uD83D", q2.Exec("\uD83D")?.Value);
-
-                // Quantified combined \uXXXX\uYYYY pair quantifies the entire astral code point
-                var qPair = new RegExp("\\uD83D\\uDC38?", flag, opts);
-                Assert.Equal(frog, qPair.Exec(frog)?.Value);
-                Assert.Equal("", qPair.Exec("\uD83D")?.Value);
+                var re = new RegExp(pat, flag, opts);
+                Assert.Null(re.Exec(frog));
+                Assert.False(re.IsMatch(frog));
             }
 
-            // /v \q{...} string set with mixed lone surrogates must not match frog, while double \uXXXX does
-            Assert.Null(new RegExp("[\\q{\\uD83D\uDC38}]", "v", opts).Exec(frog));
-            Assert.Equal(frog, new RegExp("[\\q{\\uD83D\\uDC38}]", "v", opts).Exec(frog)?.Value);
-            Assert.Throws<RegExpSyntaxException>(() => new RegExp("[^\\q{\\uD83D\uDC38}]", "v", opts));
+            // Preceded by plain literal 'x'
+            var xRe = new RegExp("x\\uD83D\uDC38", flag, opts);
+            Assert.Null(xRe.Exec(xFrog));
+            Assert.False(xRe.IsMatch(xFrog));
 
-            // Non-unicode mode: code-unit semantics match frog in all forms
-            Assert.Equal(frog, new RegExp("\\uD83D\uDC38", "", opts).Exec(frog)?.Value);
-            Assert.Equal(xFrog, new RegExp("x\\uD83D\uDC38", "", opts).Exec(xFrog)?.Value);
-            Assert.Equal(frog, new RegExp("\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
-            Assert.Equal(frog, new RegExp("\uD83D\uDC38", "", opts).Exec(frog)?.Value);
-            Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
+            // Alternation still matches second branch
+            var altRe = new RegExp("\\uD83D\uDC38|zz", flag, opts);
+            Assert.Equal("zz", altRe.Exec("zz")?.Value);
+
+            // Raw surrogate pair and double \uXXXX escape DO form a surrogate pair matching frog
+            Assert.Equal(frog, new RegExp("\uD83D\uDC38", flag, opts).Exec(frog)?.Value);
+            Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", flag, opts).Exec(frog)?.Value);
+
+            // Quantified mixed lone surrogates
+            var q1 = new RegExp("\\uD83D\uDC38?", flag, opts);
+            Assert.Null(q1.Exec(frog));
+            Assert.Equal("\uD83D", q1.Exec("\uD83D")?.Value);
+            Assert.Equal("\uD83D", q1.Exec("\uD83Dx")?.Value);
+
+            var q2 = new RegExp("\uD83D\\uDC38?", flag, opts);
+            Assert.Null(q2.Exec(frog));
+            Assert.Equal("\uD83D", q2.Exec("\uD83D")?.Value);
+
+            // Quantified combined \uXXXX\uYYYY pair quantifies the entire astral code point
+            var qPair = new RegExp("\\uD83D\\uDC38?", flag, opts);
+            Assert.Equal(frog, qPair.Exec(frog)?.Value);
+            Assert.Equal("", qPair.Exec("\uD83D")?.Value);
         }
+
+        // /v \q{...} string set with mixed lone surrogates must not match frog, while double \uXXXX does
+        Assert.Null(new RegExp("[\\q{\\uD83D\uDC38}]", "v", opts).Exec(frog));
+        Assert.Equal(frog, new RegExp("[\\q{\\uD83D\\uDC38}]", "v", opts).Exec(frog)?.Value);
+        Assert.Throws<RegExpSyntaxException>(() => new RegExp("[^\\q{\\uD83D\uDC38}]", "v", opts));
+
+        // Non-unicode mode: code-unit semantics match frog in all forms
+        Assert.Equal(frog, new RegExp("\\uD83D\uDC38", "", opts).Exec(frog)?.Value);
+        Assert.Equal(xFrog, new RegExp("x\\uD83D\uDC38", "", opts).Exec(xFrog)?.Value);
+        Assert.Equal(frog, new RegExp("\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
+        Assert.Equal(frog, new RegExp("\uD83D\uDC38", "", opts).Exec(frog)?.Value);
+        Assert.Equal(frog, new RegExp("\\uD83D\\uDC38", "", opts).Exec(frog)?.Value);
     }
 
-    [Fact]
-    public void DeferredTimeoutStillBoundsCatastrophicLookaroundsAndMultiMatchSpecialized()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void DeferredTimeoutStillBoundsCatastrophicLookaroundsAndMultiMatchSpecialized(string mode)
     {
+        var baseOpts = TestExecutionModes.GetOptions(mode);
         string evilA = new string('a', 32) + "b";
         string evilNoB = new string('a', 32) + "c";
 
@@ -758,20 +890,20 @@ public class RegExpApiAndEngineTests
         {
             foreach (string pat in new[] { @"^((?=a)a+)+b$", @"^(?:(?=a)a|a)*b" })
             {
-                var re = new RegExp(pat, "", new RegExpOptions { MatchTimeout = timeout, UseCache = false });
+                var re = new RegExp(pat, "", baseOpts with { MatchTimeout = timeout });
                 var sw = Stopwatch.StartNew();
                 Assert.Throws<RegExpMatchTimeoutException>(() => re.IsMatch(evilNoB));
                 sw.Stop();
-                Assert.True(sw.ElapsedMilliseconds < 2000, $"Pattern {pat} with timeout {timeout} took {sw.ElapsedMilliseconds}ms");
+                Assert.True(sw.ElapsedMilliseconds < 2000, $"[{mode}] Pattern {pat} with timeout {timeout} took {sw.ElapsedMilliseconds}ms");
             }
         }
 
         // Valid match on same lookaround pattern with generous timeout succeeds
-        Assert.True(new RegExp(@"^((?=a)a+)+b$", "", TimeSpan.FromSeconds(2)).IsMatch(evilA));
+        Assert.True(new RegExp(@"^((?=a)a+)+b$", "", baseOpts with { MatchTimeout = TimeSpan.FromSeconds(2) }).IsMatch(evilA));
 
         // Specialized matcher multi-match APIs still enforce tight timeouts on large inputs
         string manyAs = new string('a', 200_000);
-        var specTiny = new RegExp("a", "g", TimeSpan.FromTicks(1));
+        var specTiny = new RegExp("a", "g", baseOpts with { MatchTimeout = TimeSpan.FromTicks(1) });
         Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Count(manyAs));
         Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Replace(manyAs, "b"));
         Assert.Throws<RegExpMatchTimeoutException>(() => specTiny.Split(manyAs));
@@ -782,15 +914,19 @@ public class RegExpApiAndEngineTests
         });
 
         // Short calls with finite timeout (e.g. 10s) stay zero-allocation on hot Span APIs
-        var email10s = new RegExp(@"^[a-zA-Z0-9\-\._]+@[a-zA-Z0-9\-_]+(\.?[a-zA-Z0-9\-_]*)\.[a-zA-Z]{2,3}$", "", TimeSpan.FromSeconds(10));
-        var lit10s = new RegExp(@"mac\.com", "", TimeSpan.FromSeconds(10));
-        for (int i = 0; i < 6; i++)
+        var email10s = new RegExp(@"^[a-zA-Z0-9\-\._]+@[a-zA-Z0-9\-_]+(\.?[a-zA-Z0-9\-_]*)\.[a-zA-Z]{2,3}$", "", baseOpts with { MatchTimeout = TimeSpan.FromSeconds(10) });
+        var lit10s = new RegExp(@"mac\.com", "", baseOpts with { MatchTimeout = TimeSpan.FromSeconds(10) });
+        int warmup = mode == "AutoTierUp" ? RegExpOptions.DefaultIlTierUpThreshold + 4 : 6;
+        for (int i = 0; i < warmup; i++)
         {
             _ = email10s.IsMatch("alice@mac.com".AsSpan());
+            _ = email10s.IsMatch("alice(at)mac.com".AsSpan());
             _ = lit10s.IsMatch("alice@mac.com".AsSpan());
             _ = lit10s.TryMatch("alice@mac.com".AsSpan(), out _);
         }
+#if !NETFRAMEWORK
         long before = GC.GetAllocatedBytesForCurrentThread();
+#endif
         for (int i = 0; i < 200; i++)
         {
             Assert.True(email10s.IsMatch("alice@mac.com".AsSpan()));
@@ -798,19 +934,27 @@ public class RegExpApiAndEngineTests
             Assert.True(lit10s.IsMatch("alice@mac.com".AsSpan()));
             Assert.True(lit10s.TryMatch("alice@mac.com".AsSpan(), out _));
         }
+#if !NETFRAMEWORK
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+#endif
     }
 
-    [Fact]
-    public void PrefilterRankingOptimizesDnaAndTagCloudPatterns()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void PrefilterRankingOptimizesDnaAndTagCloudPatterns(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
+
         // 1. SunSpider regexp-dna: 2-char leading prefixes upgrade to 5-char BoundedInnerMultiLiteral
-        var dna1 = new RegExp("ag[act]gtaaa|tttac[agt]ct", "ig", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
-        var dna2 = new RegExp("agggt[cgt]aa|tt[acg]accct", "ig", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
+        var dna1 = new RegExp("ag[act]gtaaa|tttac[agt]ct", "ig", opts);
+        var dna2 = new RegExp("agggt[cgt]aa|tt[acg]accct", "ig", opts);
         Assert.Equal(PrefilterKind.BoundedInnerMultiLiteral, dna1.PrefilterKind);
         Assert.Equal(PrefilterKind.BoundedInnerMultiLiteral, dna2.PrefilterKind);
-        Assert.True(dna1.IsTier1Compiled);
-        Assert.True(dna2.IsTier1Compiled);
+        if (mode == "Compiled")
+        {
+            Assert.True(dna1.IsTier1Compiled);
+            Assert.True(dna2.IsTier1Compiled);
+        }
 
         string dnaSample = "xxAGAGTAAAyyTTTACACTzzAGGGTCAAwwTTAACCCTqq";
         Assert.Equal(2, dna1.Count(dnaSample));
@@ -822,11 +966,12 @@ public class RegExpApiAndEngineTests
             new RegExp("agggt[cgt]aa|tt[acg]accct", "ig", RegExpOptions.Interpreted).Count(dnaSample),
             dna2.Count(dnaSample));
 
-        // 2. SunSpider string-tagcloud bracket pattern: extracts InnerLiteralWithPrefixClass('[') AND compiles to Tier-1 IL
-        var bracketRe = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
-        var bracketInterp = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+        // 2. SunSpider string-tagcloud bracket pattern: extracts InnerLiteralWithPrefixClass('[')
+        var bracketRe = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", opts);
+        var bracketInterp = new RegExp(@"(?:^|:|,)(?:\s*\[)+", "g", RegExpOptions.Interpreted with { UseCache = false });
         Assert.Equal(PrefilterKind.InnerLiteralWithPrefixClass, bracketRe.PrefilterKind);
-        Assert.True(bracketRe.IsTier1Compiled);
+        if (mode == "Compiled")
+            Assert.True(bracketRe.IsTier1Compiled);
 
         string[] bracketInputs =
         [
@@ -847,8 +992,8 @@ public class RegExpApiAndEngineTests
         }
 
         // 3. Non-multiline ^ inside alternation without inner literal: AllowPositionZero avoids pulling \s into LeadingCharClass
-        var altAnchorRe = new RegExp(@"(?:^|:|,)\s*\w+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
-        var altAnchorInterp = new RegExp(@"(?:^|:|,)\s*\w+", "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
+        var altAnchorRe = new RegExp(@"(?:^|:|,)\s*\w+", "g", opts);
+        var altAnchorInterp = new RegExp(@"(?:^|:|,)\s*\w+", "g", RegExpOptions.Interpreted with { UseCache = false });
         Assert.Equal(PrefilterKind.LeadingCharClass, altAnchorRe.PrefilterKind);
         foreach (string inp in new[] { "foo, bar: baz", "  foo, bar", "x  foo", "!!!foo, bar", "   " })
         {
@@ -858,24 +1003,28 @@ public class RegExpApiAndEngineTests
         }
     }
 
-    [Fact]
-    public void Tier1IlSupportsOptionalCapturesAndDeterministicQuantifiedSequences()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void Tier1IlSupportsOptionalCapturesAndDeterministicQuantifiedSequences(string mode)
     {
-        // 1. SunSpider string-tagcloud JSON tokenizer compiles to Tier-1 IL!
+        var opts = TestExecutionModes.GetOptions(mode);
+
+        // 1. SunSpider string-tagcloud JSON tokenizer
         const string jsonTokPat = @"""[^""\\\n\r]*""|true|false|null|-?\d+(?:\.\d*)?(:?[eE][+\-]?\d+)?";
-        var tokCompiled = new RegExp(jsonTokPat, "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
-        var tokInterp = new RegExp(jsonTokPat, "g", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
-        Assert.True(tokCompiled.IsTier1Compiled);
+        var tokRe = new RegExp(jsonTokPat, "g", opts);
+        var tokInterp = new RegExp(jsonTokPat, "g", RegExpOptions.Interpreted with { UseCache = false });
+        if (mode == "Compiled")
+            Assert.True(tokRe.IsTier1Compiled);
 
         string jsonSample = "[{\"tag\": \"hello\", \"n\": -12.34e+5, \"k\": 42, \"bad\": 12e, \"b\": true, \"f\": false, \"z\": null}]";
-        Assert.Equal(tokInterp.Replace(jsonSample, "]"), tokCompiled.Replace(jsonSample, "]"));
-        tokCompiled.LastIndex = 0;
-        var mExp = tokCompiled.Exec("val: 1.5e-3");
+        Assert.Equal(tokInterp.Replace(jsonSample, "]"), tokRe.Replace(jsonSample, "]"));
+        tokRe.LastIndex = 0;
+        var mExp = tokRe.Exec("val: 1.5e-3");
         Assert.NotNull(mExp);
         Assert.Equal("1.5e-3", mExp!.Value);
         Assert.Equal("e-3", mExp[1].Value);
-        tokCompiled.LastIndex = 0;
-        var mNoExp = tokCompiled.Exec("val: 123e");
+        tokRe.LastIndex = 0;
+        var mNoExp = tokRe.Exec("val: 123e");
         Assert.NotNull(mNoExp);
         Assert.Equal("123", mNoExp!.Value);
         Assert.False(mNoExp[1].Success); // Partial exponent failure must undo capture 1!
@@ -908,38 +1057,41 @@ public class RegExpApiAndEngineTests
 
         foreach (var (pat, inp) in cases)
         {
-            var reIl = new RegExp(pat, "", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Compiled, UseCache = false });
-            var reVm = new RegExp(pat, "", new RegExpOptions { ExecutionMode = RegExpExecutionMode.Interpreted, UseCache = false });
-            Assert.True(reIl.IsTier1Compiled, $"Expected Tier-1 IL compilation for /{pat}/");
+            var reMode = new RegExp(pat, "", opts);
+            var reVm = new RegExp(pat, "", RegExpOptions.Interpreted with { UseCache = false });
+            if (mode == "Compiled")
+                Assert.True(reMode.IsTier1Compiled, $"Expected Tier-1 IL compilation for /{pat}/");
 
-            var mIl = reIl.Exec(inp);
+            var mMode = reMode.Exec(inp);
             var mVm = reVm.Exec(inp);
             if (mVm is null)
             {
-                Assert.Null(mIl);
+                Assert.Null(mMode);
             }
             else
             {
-                Assert.NotNull(mIl);
-                Assert.Equal(mVm.Index, mIl!.Index);
-                Assert.Equal(mVm.Value, mIl.Value);
-                Assert.Equal(mVm.GroupCount, mIl.GroupCount);
+                Assert.NotNull(mMode);
+                Assert.Equal(mVm.Index, mMode!.Index);
+                Assert.Equal(mVm.Value, mMode.Value);
+                Assert.Equal(mVm.GroupCount, mMode.GroupCount);
                 for (int g = 0; g < mVm.GroupCount; g++)
                 {
-                    Assert.Equal(mVm[g].Success, mIl[g].Success);
-                    Assert.Equal(mVm[g].Value, mIl[g].Value);
+                    Assert.Equal(mVm[g].Success, mMode[g].Success);
+                    Assert.Equal(mVm[g].Value, mMode[g].Value);
                 }
             }
         }
     }
 
-    [Fact]
-    public void FindMatchesBatchesSpecializedAndGeneralPatterns()
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void FindMatchesBatchesSpecializedAndGeneralPatterns(string mode)
     {
+        var opts = TestExecutionModes.GetOptions(mode);
         Span<RegExpMatchSpan> buf = stackalloc RegExpMatchSpan[4];
 
         // 1. Single-char literal
-        var rChar = new RegExp("a", "g");
+        var rChar = new RegExp("a", "g", opts);
         int n = rChar.FindMatches("abacadaea".AsSpan(), buf, 0);
         Assert.Equal(4, n);
         Assert.Equal(new RegExpMatchSpan(0, 1), buf[0]);
@@ -951,7 +1103,7 @@ public class RegExpApiAndEngineTests
         Assert.Equal(new RegExpMatchSpan(8, 1), buf[0]);
 
         // 2. Multi-char literal
-        var rLit = new RegExp("ab", "g");
+        var rLit = new RegExp("ab", "g", opts);
         n = rLit.FindMatches("xxab_ab_ab".AsSpan(), buf, 0);
         Assert.Equal(3, n);
         Assert.Equal(new RegExpMatchSpan(2, 2), buf[0]);
@@ -959,7 +1111,7 @@ public class RegExpApiAndEngineTests
         Assert.Equal(new RegExpMatchSpan(8, 2), buf[2]);
 
         // 3. \b\w+\b with short gaps, long gaps (>16), long runs (>24), and mid-word startIndex
-        var rWord = new RegExp(@"\b\w+\b", "g");
+        var rWord = new RegExp(@"\b\w+\b", "g", opts);
         string longGap = new string(' ', 25);
         string longWord = new string('z', 30);
         string text = $"a=bc+def{longGap}{longWord}!";
@@ -976,7 +1128,7 @@ public class RegExpApiAndEngineTests
         Assert.Equal(longWord, text.Substring(buf[1].Index, buf[1].Length));
 
         // 4. Stops immediately after an empty match
-        var rEmpty = new RegExp("a*", "g");
+        var rEmpty = new RegExp("a*", "g", opts);
         n = rEmpty.FindMatches("baaa".AsSpan(), buf, 0);
         Assert.Equal(1, n);
         Assert.Equal(new RegExpMatchSpan(0, 0), buf[0]);
@@ -986,7 +1138,7 @@ public class RegExpApiAndEngineTests
         Assert.Equal(new RegExpMatchSpan(4, 0), buf[1]);
 
         // 5. General (non-specialized) pattern with capture group
-        var rGen = new RegExp(@"id=(\d+)", "g");
+        var rGen = new RegExp(@"id=(\d+)", "g", opts);
         n = rGen.FindMatches("id=1 id=22 id=333".AsSpan(), buf, 0);
         Assert.Equal(3, n);
         Assert.Equal(new RegExpMatchSpan(0, 4), buf[0]);

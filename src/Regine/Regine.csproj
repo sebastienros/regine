@@ -1,9 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>netstandard2.0;net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
+    <TargetFrameworks Condition="'$(BundledNETCoreAppTargetFrameworkVersion)' != '' And $([MSBuild]::VersionGreaterThanOrEquals('$(BundledNETCoreAppTargetFrameworkVersion)', '11.0'))">netstandard2.0;net10.0;net11.0</TargetFrameworks>
     <Title>Regine</Title>
-    <Description>High-performance ECMAScript (ES2025) regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring SIMD fast paths, bytecode VM, optional DynamicMethod IL tier-up, and linear-time Lazy DFA / PikeVM ReDoS protection.</Description>
+    <Description>High-performance ECMAScript (ES2025) regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring SIMD fast paths, bytecode VM, optional DynamicMethod IL tier-up, MicroJit native x64/ARM64 compilation, and linear-time Lazy DFA / PikeVM ReDoS protection.</Description>
     <PackageTags>regex;regexp;ecmascript;javascript;simd;dfa;aot</PackageTags>
     <IsPackable>true</IsPackable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -27,6 +28,10 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
     <PackageReference Include="System.Memory" />
     <PackageReference Include="System.Reflection.Emit.Lightweight" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.0'">
+    <PackageReference Include="MicroJit" />
   </ItemGroup>
 
 </Project>

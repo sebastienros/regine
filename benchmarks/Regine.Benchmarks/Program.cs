@@ -12,6 +12,18 @@ public static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0].Equals("--microjit", StringComparison.OrdinalIgnoreCase))
+        {
+            MicroJitEvaluationRunner.Run();
+            return;
+        }
+
+        if (args.Length >= 3 && args[0].Equals("--microjit-mem", StringComparison.OrdinalIgnoreCase))
+        {
+            MicroJitEvaluationRunner.RunMemoryChild(args[1], int.Parse(args[2]));
+            return;
+        }
+
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
     }
 }

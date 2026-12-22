@@ -1,7 +1,12 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+#if !NETSTANDARD2_0
+using MicroJit.Ir;
+using MicroJit.Runtime;
+#endif
 using Regine.Analysis;
 using Regine.Bytecode;
 using Regine.Compiler;
@@ -13,16 +18,22 @@ namespace Regine;
 
 /// <summary>
 /// Immutable, thread-safe compiled RegExp core (shared across Regine instances &amp; cached by RegExpCache).
-/// Orchestrates all 4 execution engines:
+/// Orchestrates all execution engines:
 ///   1. Zero-Compile Specialized SIMD Fast Paths (Literal, MultiLiteral SearchValues, CharClassRun)
 ///   2. Tier-0 Irregexp Bytecode VM (instant cold first run!)
 ///   3. Tier-1 DynamicMethod IL JIT (automatic tier-up on repeated runs, works on net481, net10.0, net11.0!)
-///   4. Non-Backtracking Linear-Time Engine (Lazy DFA / PikeVM ReDoS fallback!)
+///   4. MicroJit Native x64/ARM64 Backend (100% NativeAOT-compatible, zero Reflection.Emit!)
+///   5. Non-Backtracking Linear-Time Engine (Lazy DFA / PikeVM ReDoS fallback!)
 /// </summary>
 internal sealed class CompiledRegExpCore
 {
     [ThreadStatic]
     private static int[]? t_ilBtStack;
+
+#if !NETSTANDARD2_0
+    private static readonly ExecutionOptions s_microJitInfiniteFuel = new() { Fuel = long.MaxValue / 2, MaxRecursionDepth = 64 };
+    private static readonly ExecutionOptions s_microJitTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64 };
+#endif
 
     public readonly string Source;
     public readonly RegExpFlags Flags;
@@ -33,19 +44,25 @@ internal sealed class CompiledRegExpCore
     public readonly int BacktrackBudget;
     public readonly RegExpExecutionMode Mode;
     public readonly int TierUpThreshold;
+    public readonly int IlTierUpThreshold;
     public readonly bool DisableIlCompilation;
+    public readonly bool DisableMicroJitCompilation;
     public readonly int MaxIlExpandedNodes;
     public readonly bool IsCached;
 
-    // Tier-1 JIT state (lazily populated on tier-up or eagerly in Compiled mode; atomically swapped/evicted via single reference)
+    // Tier-2 Optimizing JIT state (DynamicMethod IL; atomically swapped/evicted via single reference)
     private volatile CompiledIlArtifact? _jitArtifact;
+    // Tier-1 Baseline Native JIT state (MicroJit x64/ARM64; atomically swapped/evicted via single reference)
+    private volatile CompiledMicroJitArtifact? _microJitArtifact;
     private int _ticks;
-    private int _tierUpState; // 0 = not started, 1 = compiling/done, 2 = ineligible
+    // 0 = Tier-0 initial, 1 = Tier-1 MicroJit compiling, 2 = Tier-1 MicroJit active (eligible for Tier-2 IL),
+    // 3 = Tier-2 IL compiling, 4 = terminal (Tier-2 IL active or all applicable tiers exhausted/evicted)
+    private int _tierUpState;
 
     // Optional test/benchmark override to exercise the !IsDynamicCodeSupported (NativeAOT) code path on JIT runtimes.
     internal static bool DisableDynamicCodeForTesting;
 
-    // Linear engine (lazily populated on ReDoS fallback, ambiguous nested quantifiers, IL-ineligible/AOT IsMatch, or Linear mode)
+    // Linear engine (lazily populated on ReDoS fallback, ambiguous nested quantifiers, IL/MicroJit-ineligible IsMatch, or Linear mode)
     private volatile LinearEngine? _linearEngine;
     private volatile bool _preferLinear;
     private volatile bool _useLinearForIsMatch;
@@ -69,7 +86,9 @@ internal sealed class CompiledRegExpCore
         BacktrackBudget = options.BacktrackBudget;
         Mode = options.ExecutionMode;
         TierUpThreshold = options.TierUpThreshold;
+        IlTierUpThreshold = options.IlTierUpThreshold;
         DisableIlCompilation = options.DisableIlCompilation;
+        DisableMicroJitCompilation = options.DisableMicroJitCompilation;
         MaxIlExpandedNodes = options.MaxIlExpandedNodes;
         IsCached = isCached;
 
@@ -77,7 +96,11 @@ internal sealed class CompiledRegExpCore
         {
             if (options.ExecutionMode == RegExpExecutionMode.Compiled)
             {
-                TryTierUpToIl();
+                TryCompileEagerIlOrFallback();
+            }
+            else if (options.ExecutionMode == RegExpExecutionMode.MicroJit)
+            {
+                TryCompileEagerMicroJit();
             }
             else if (options.ExecutionMode == RegExpExecutionMode.Linear
                 || (options.ExecutionMode == RegExpExecutionMode.AutoTierUp && analyzed.HasAmbiguousNestedQuantifier))
@@ -107,7 +130,7 @@ internal sealed class CompiledRegExpCore
 
         if (specialized is null)
         {
-            // Bytecode compilation is ultra-fast (~2-10us) and serves both Tier-0 and fallback for IL-ineligible patterns
+            // Bytecode compilation is ultra-fast (~2-10us) and serves both Tier-0 and fallback for IL/MicroJit-ineligible patterns
             bytecode = BytecodeCompiler.Compile(analyzed);
         }
 
@@ -115,6 +138,19 @@ internal sealed class CompiledRegExpCore
     }
 
     public bool IsTier1Compiled => _jitArtifact is not null;
+    public bool IsMicroJitCompiled => _microJitArtifact is { IsDisposed: false };
+    internal int MicroJitMachineCodeBytes => _microJitArtifact?.MachineCodeBytes ?? 0;
+    internal CompiledMicroJitArtifact? ActiveMicroJit => _microJitArtifact;
+    internal bool PreferLinear => _preferLinear;
+
+    private bool CanUseIl =>
+        !DisableIlCompilation && MaxIlExpandedNodes > 0
+        && (!IsCached || RegExpCache.IlMaxSize > 0)
+        && Polyfill.IsDynamicCodeSupported && !DisableDynamicCodeForTesting;
+
+    private bool CanUseMicroJit =>
+        !DisableMicroJitCompilation && MicroJitCompiler.IsSupported && Bytecode is not null
+        && (!IsCached || RegExpCache.MicroJitMaxSize > 0);
 
     internal void EvictIl(CompiledIlArtifact expected)
     {
@@ -122,7 +158,7 @@ internal sealed class CompiledRegExpCore
         {
             // Demote cleanly to Tier-0 Bytecode VM (+ Lazy DFA IsMatch when eligible) rather than
             // resetting _tierUpState = 0, preventing infinite JIT-compile/evict ping-pong under slot contention.
-            Interlocked.Exchange(ref _tierUpState, 2);
+            Interlocked.Exchange(ref _tierUpState, 4);
             if (Bytecode is not { IsDeterministic: true }
                 && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
             {
@@ -131,43 +167,131 @@ internal sealed class CompiledRegExpCore
         }
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void TryTierUpToIl()
+    internal void EvictMicroJit(CompiledMicroJitArtifact expected)
     {
-        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
-            return;
-
-        if (!DisableIlCompilation && MaxIlExpandedNodes > 0
-            && (!IsCached || RegExpCache.IlMaxSize > 0)
-            && Polyfill.IsDynamicCodeSupported && !DisableDynamicCodeForTesting)
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _microJitArtifact, null, expected), expected))
         {
-            CompiledIlArtifact? compiled = IsCached
-                ? RegExpCache.TryGetCachedIl(Source, Flags, MaxIlExpandedNodes, this)
-                : null;
-
-            bool fromIlCache = compiled is not null;
-            compiled ??= IlCompiler.TryCompile(Analyzed, MaxIlExpandedNodes);
-
-            if (compiled is not null)
-            {
-                _jitArtifact = compiled;
-                if (IsCached && !fromIlCache)
-                {
-                    RegExpCache.StoreCachedIl(Source, Flags, MaxIlExpandedNodes, compiled, this);
-                }
-                return;
-            }
+            Interlocked.Exchange(ref _tierUpState, 4);
+            expected.ReleaseOwner();
         }
+    }
 
-        _tierUpState = 2;
-        // NativeAOT (!IsDynamicCodeSupported), DisableIlCompilation, or IL-ineligible backtracking pattern:
-        // if LazyDfa-supported, promote IsMatch to the pre-multiplied O(n) Lazy DFA!
-        // (Deterministic bytecode already runs faster via zero-stackalloc SIMD superinstructions.)
+    private bool TryInstallMicroJit()
+    {
+        if (!CanUseMicroJit)
+            return false;
+
+        CompiledMicroJitArtifact? compiled = IsCached
+            ? RegExpCache.TryGetCachedMicroJit(Source, Flags)
+            : null;
+
+        bool fromCache = compiled is not null;
+        compiled ??= MicroJitCompiler.TryCompile(Bytecode!);
+        if (compiled is null)
+            return false;
+
+        _microJitArtifact = compiled;
+        if (IsCached && !fromCache)
+            RegExpCache.StoreCachedMicroJit(Source, Flags, compiled, this);
+        return true;
+    }
+
+    private bool TryInstallIl()
+    {
+        if (!CanUseIl)
+            return false;
+
+        CompiledIlArtifact? compiled = IsCached
+            ? RegExpCache.TryGetCachedIl(Source, Flags, MaxIlExpandedNodes, this)
+            : null;
+
+        bool fromIlCache = compiled is not null;
+        compiled ??= IlCompiler.TryCompile(Analyzed, MaxIlExpandedNodes);
+        if (compiled is null)
+            return false;
+
+        _jitArtifact = compiled;
+        if (IsCached && !fromIlCache)
+            RegExpCache.StoreCachedIl(Source, Flags, MaxIlExpandedNodes, compiled, this);
+        return true;
+    }
+
+    private void TryPromoteLazyDfaForIsMatch()
+    {
         if (Bytecode is not { IsDeterministic: true }
             && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
         {
             _useLinearForIsMatch = true;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryCompileEagerMicroJit()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
+            return;
+
+        TryInstallMicroJit();
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryCompileEagerIlOrFallback()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 3, 0) != 0)
+            return;
+
+        if (TryInstallIl())
+        {
+            Volatile.Write(ref _tierUpState, 4);
+            return;
+        }
+
+        // On NativeAOT (!IsDynamicCodeSupported) or when IL is disabled/exceeds MaxIlExpandedNodes,
+        // fall back cleanly to MicroJit (unless disabled) before Lazy DFA / Bytecode VM.
+        if (!TryInstallMicroJit())
+            TryPromoteLazyDfaForIsMatch();
+
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTierUpFromTier0()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
+            return;
+
+        bool canLaterPromoteToIl = CanUseIl;
+
+        // Tier-1: MicroJit baseline native JIT (unless IL is already scheduled immediately at or before TierUpThreshold)
+        if ((!canLaterPromoteToIl || IlTierUpThreshold > TierUpThreshold) && TryInstallMicroJit())
+        {
+            Volatile.Write(ref _tierUpState, canLaterPromoteToIl ? 2 : 4);
+            return;
+        }
+
+        // MicroJit unavailable, disabled, or pattern ineligible (e.g. Unicode /u, MultilineStartAnchor):
+        // try Tier-2 DynamicMethod IL directly, otherwise promote Lazy DFA IsMatch when eligible.
+        if (!TryInstallIl())
+            TryPromoteLazyDfaForIsMatch();
+
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTierUpFromMicroJitToIl()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 3, 2) != 2)
+            return;
+
+        if (TryInstallIl())
+        {
+            // Release Tier-1 MicroJit artifact so we never hold both MicroJit and IL native code per core.
+            var oldMj = Interlocked.Exchange(ref _microJitArtifact, null);
+            oldMj?.ReleaseOwner();
+        }
+
+        Volatile.Write(ref _tierUpState, 4);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -254,6 +378,346 @@ internal sealed class CompiledRegExpCore
         }
     }
 
+#if !NETSTANDARD2_0
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private MatchStatus RunMicroJitMatch(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        bool writeCaps,
+        long deadlineTicks)
+    {
+        if (deadlineTicks != 0 && CheckDeadline(ref deadlineTicks))
+            return MatchStatus.TimedOut;
+
+        int mode = sticky ? CompiledMicroJitArtifact.ModeMatchSticky : CompiledMicroJitArtifact.ModeMatchOnce;
+        bool needCaps = writeCaps && mj.CaptureCount > 0;
+        var execOpts = deadlineTicks == 0 ? s_microJitInfiniteFuel : s_microJitTimeoutChunkFuel;
+
+        try
+        {
+            long res;
+            if (!mj.NeedsScratchBufferForMatch(needCaps))
+            {
+                res = mj.ExecFn.InvokeWithReadOnlyChars(text, startIndex, mode, BacktrackBudget, 0, options: execOpts);
+            }
+            else if (needCaps && !mj.NeedsBacktrack && mj.LoopRegCount == 0)
+            {
+                // Deterministic capturing pattern (e.g. IsoDate): write captures directly into caller's span!
+                res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                    text,
+                    MemoryMarshal.Cast<int, char>(captureRegisters),
+                    startIndex, mode, BacktrackBudget, 1, options: execOpts);
+            }
+            else
+            {
+                int capRegInts = (needCaps || mj.NeedsCapsForExecution) && mj.CaptureCount > 0
+                    ? (mj.CaptureCount + 1) * 2
+                    : 0;
+                int minInts = capRegInts + mj.LoopRegCount + 96;
+                if (minInts <= 256)
+                {
+                    Span<int> scratch = stackalloc int[256];
+                    res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                        text,
+                        MemoryMarshal.Cast<int, char>(scratch),
+                        startIndex, mode, BacktrackBudget, needCaps ? 1 : 0, options: execOpts);
+
+                    if (res >= 0)
+                    {
+                        if (needCaps)
+                            scratch.Slice(2, capRegInts - 2).CopyTo(captureRegisters.Slice(2, capRegInts - 2));
+                        if (captureRegisters.Length >= 2)
+                        {
+                            captureRegisters[0] = (int)((ulong)res >> 32);
+                            captureRegisters[1] = (int)(uint)res;
+                        }
+                        return MatchStatus.Matched;
+                    }
+                    if (res == CompiledMicroJitArtifact.ResultStackOverflow)
+                        return RunMicroJitMatchPooled(mj, text, startIndex, mode, captureRegisters, needCaps, capRegInts, deadlineTicks, execOpts);
+                }
+                else
+                {
+                    return RunMicroJitMatchPooled(mj, text, startIndex, mode, captureRegisters, needCaps, capRegInts, deadlineTicks, execOpts);
+                }
+            }
+
+            if (res >= 0)
+            {
+                if (captureRegisters.Length >= 2)
+                {
+                    captureRegisters[0] = (int)((ulong)res >> 32);
+                    captureRegisters[1] = (int)(uint)res;
+                }
+                return MatchStatus.Matched;
+            }
+            if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                return MatchStatus.NoMatch;
+            if (res == CompiledMicroJitArtifact.ResultBacktrackLimitExceeded)
+                return MatchStatus.BacktrackLimitExceeded;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && CheckDeadline(ref deadlineTicks))
+                return MatchStatus.TimedOut;
+        }
+        catch (ObjectDisposedException)
+        {
+            // Concurrent cache eviction race: fall back cleanly to Tier-0 Bytecode VM
+        }
+
+        return FallbackMicroJitToBytecode(text, startIndex, sticky, captureRegisters, deadlineTicks);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private MatchStatus FallbackMicroJitToBytecode(
+        ReadOnlySpan<char> text,
+        int startIndex,
+        bool sticky,
+        Span<int> captureRegisters,
+        long deadlineTicks)
+    {
+        int reqLen = (CaptureCount + 1) * 2;
+        if (captureRegisters.Length >= reqLen)
+            return BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, captureRegisters, BacktrackBudget, deadlineTicks);
+
+        Span<int> fbRegs = reqLen <= 64 ? stackalloc int[reqLen] : new int[reqLen];
+        return BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, fbRegs, BacktrackBudget, deadlineTicks);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private MatchStatus RunMicroJitMatchPooled(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startIndex,
+        int mode,
+        Span<int> captureRegisters,
+        bool needCaps,
+        int capRegInts,
+        long deadlineTicks,
+        ExecutionOptions execOpts)
+    {
+        int[] rented = ArrayPool<int>.Shared.Rent(Math.Max(16_384, capRegInts + mj.LoopRegCount + 1024));
+        try
+        {
+            long res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                text,
+                MemoryMarshal.Cast<int, char>(rented.AsSpan()),
+                startIndex, mode, BacktrackBudget, needCaps ? 1 : 0, options: execOpts);
+
+            if (res >= 0)
+            {
+                if (needCaps)
+                    rented.AsSpan(2, capRegInts - 2).CopyTo(captureRegisters.Slice(2, capRegInts - 2));
+                if (captureRegisters.Length >= 2)
+                {
+                    captureRegisters[0] = (int)((ulong)res >> 32);
+                    captureRegisters[1] = (int)(uint)res;
+                }
+                return MatchStatus.Matched;
+            }
+            if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                return MatchStatus.NoMatch;
+            if (res == CompiledMicroJitArtifact.ResultBacktrackLimitExceeded)
+                return MatchStatus.BacktrackLimitExceeded;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && CheckDeadline(ref deadlineTicks))
+                return MatchStatus.TimedOut;
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rented);
+        }
+
+        return FallbackMicroJitToBytecode(text, startIndex, mode == CompiledMicroJitArtifact.ModeMatchSticky, captureRegisters, deadlineTicks);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int RunMicroJitCount(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startIndex)
+    {
+        try
+        {
+            long res;
+            if (!mj.NeedsScratchBufferForCount)
+            {
+                res = mj.ExecFn.InvokeWithReadOnlyChars(
+                    text,
+                    startIndex,
+                    CompiledMicroJitArtifact.ModeCountMatches,
+                    BacktrackBudget,
+                    0,
+                    options: s_microJitInfiniteFuel);
+            }
+            else
+            {
+                Span<int> scratch = stackalloc int[256];
+                res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                    text,
+                    MemoryMarshal.Cast<int, char>(scratch),
+                    startIndex,
+                    CompiledMicroJitArtifact.ModeCountMatches,
+                    BacktrackBudget,
+                    0,
+                    options: s_microJitInfiniteFuel);
+
+                if (res == CompiledMicroJitArtifact.ResultStackOverflow)
+                {
+                    int[] rented = ArrayPool<int>.Shared.Rent(16_384);
+                    try
+                    {
+                        res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                            text,
+                            MemoryMarshal.Cast<int, char>(rented.AsSpan()),
+                            startIndex,
+                            CompiledMicroJitArtifact.ModeCountMatches,
+                            BacktrackBudget,
+                            0,
+                            options: s_microJitInfiniteFuel);
+                    }
+                    finally
+                    {
+                        ArrayPool<int>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            if (res >= 0)
+                return (int)res;
+        }
+        catch (JitTrapException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return -1;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal int FindMatchesMicroJit(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> input,
+        int startIndex,
+        Span<RegExpMatchSpan> destination,
+        long deadlineTicks,
+        TimeSpan matchTimeout)
+    {
+        var execOpts = deadlineTicks == 0 ? s_microJitInfiniteFuel : s_microJitTimeoutChunkFuel;
+        bool needScratch = mj.NeedsScratchBufferForCount;
+        Span<int> scratch = needScratch ? stackalloc int[256] : default;
+        Span<char> scratchChars = needScratch ? MemoryMarshal.Cast<int, char>(scratch) : default;
+        int count = 0;
+        int pos = startIndex;
+        int len = input.Length;
+
+        try
+        {
+            using var session = mj.ExecFn.CreateSession(execOpts);
+            while (count < destination.Length && pos <= len)
+            {
+                if (count > 0 && deadlineTicks != 0 && (count & 63) == 0 && CheckDeadline(ref deadlineTicks))
+                    ThrowTimeout(matchTimeout);
+
+                long res = needScratch
+                    ? session.InvokeWithCharsReadAndWrite(input, scratchChars, pos, CompiledMicroJitArtifact.ModeMatchOnce, BacktrackBudget, 0)
+                    : session.InvokeWithReadOnlyChars(input, pos, CompiledMicroJitArtifact.ModeMatchOnce, BacktrackBudget, 0);
+
+                if (res >= 0)
+                {
+                    int s = (int)((ulong)res >> 32);
+                    int e = (int)(uint)res;
+                    int mLen = e - s;
+                    destination[count++] = new RegExpMatchSpan(s, mLen);
+                    if (mLen == 0)
+                        break;
+                    pos = e;
+                    continue;
+                }
+
+                if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                    break;
+
+                // Stack overflow, backtrack budget exceeded, or trap: fall back to general Execute for remaining matches
+                return FinishFindMatchesFallback(input, pos, destination, count, deadlineTicks, matchTimeout);
+            }
+            return count;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && CheckDeadline(ref deadlineTicks))
+                ThrowTimeout(matchTimeout);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return FinishFindMatchesFallback(input, pos, destination, count, deadlineTicks, matchTimeout);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FinishFindMatchesFallback(
+        ReadOnlySpan<char> input,
+        int pos,
+        Span<RegExpMatchSpan> destination,
+        int count,
+        long deadlineTicks,
+        TimeSpan matchTimeout)
+    {
+        int regLen = (CaptureCount + 1) * 2;
+        Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
+        int len = input.Length;
+        while (count < destination.Length && pos <= len)
+        {
+            if (count > 0 && deadlineTicks != 0 && (count & 63) == 0 && CheckDeadline(ref deadlineTicks))
+                ThrowTimeout(matchTimeout);
+
+            if (!Execute(input, pos, sticky: false, regs, deadlineTicks, matchTimeout))
+                break;
+
+            int s = regs[0];
+            int e = regs[1];
+            int mLen = e - s;
+            destination[count++] = new RegExpMatchSpan(s, mLen);
+            if (mLen == 0)
+                break;
+
+            pos = e;
+        }
+        return count;
+    }
+#endif
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void TickAutoTierUp()
+    {
+        int state = Volatile.Read(ref _tierUpState);
+        if (state == 0)
+        {
+            if (Interlocked.Increment(ref _ticks) > TierUpThreshold)
+                TryTierUpFromTier0();
+        }
+        else if (state == 2)
+        {
+            if (Interlocked.Increment(ref _ticks) > IlTierUpThreshold)
+                TryTierUpFromMicroJitToIl();
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Execute(
         ReadOnlySpan<char> text,
@@ -283,7 +747,7 @@ internal sealed class CompiledRegExpCore
             return false;
         }
 
-        // Engine 4 (Linear Mode or promoted ReDoS-safe pattern): Lazy DFA / PikeVM
+        // Engine 5 (Linear Mode or promoted ReDoS-safe pattern): Lazy DFA / PikeVM
         if (_preferLinear && _linearEngine is not null)
         {
             var linStatus = _linearEngine.TryMatch(text, startIndex, sticky, captureRegisters, deadlineTicks);
@@ -291,7 +755,7 @@ internal sealed class CompiledRegExpCore
             return linStatus == MatchStatus.Matched;
         }
 
-        // Engine 3: Tier-1 DynamicMethod IL JIT (if already tiered up!)
+        // Engine 3: Tier-2 DynamicMethod IL Optimizing JIT (if already promoted!)
         var jit = _jitArtifact;
         if (jit is not null)
         {
@@ -302,24 +766,33 @@ internal sealed class CompiledRegExpCore
             return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
         }
 
-        // Auto Tier-Up tick counter (just like V8's RegExp ticks!)
-        if (Mode == RegExpExecutionMode.AutoTierUp && _tierUpState == 0)
+        // 3-Tier Auto Tier-Up tick counter (Tier-0 Bytecode -> Tier-1 MicroJit -> Tier-2 DynamicMethod IL)
+        if (Mode == RegExpExecutionMode.AutoTierUp)
         {
-            int ticks = Interlocked.Increment(ref _ticks);
-            if (ticks > TierUpThreshold)
+            TickAutoTierUp();
+            jit = _jitArtifact;
+            if (jit is not null)
             {
-                TryTierUpToIl();
-                jit = _jitArtifact;
-                if (jit is not null)
-                {
-                    var status = RunIl(jit, text, startIndex, sticky, captureRegisters, deadlineTicks);
-                    if (status == MatchStatus.Matched) return true;
-                    if (status == MatchStatus.NoMatch) return false;
-                    if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
-                    return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
-                }
+                var status = RunIl(jit, text, startIndex, sticky, captureRegisters, deadlineTicks);
+                if (status == MatchStatus.Matched) return true;
+                if (status == MatchStatus.NoMatch) return false;
+                if (status == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+                return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
             }
         }
+
+#if !NETSTANDARD2_0
+        // Engine 4: Tier-1 MicroJit Native x64/ARM64 Baseline JIT (100% NativeAOT-compatible!)
+        var mj = _microJitArtifact;
+        if (mj is not null)
+        {
+            var mjStatus = RunMicroJitMatch(mj, text, startIndex, sticky, captureRegisters, writeCaps: true, deadlineTicks);
+            if (mjStatus == MatchStatus.Matched) return true;
+            if (mjStatus == MatchStatus.NoMatch) return false;
+            if (mjStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return ExecuteLinearFallback(text, startIndex, sticky, captureRegisters, deadlineTicks, matchTimeout);
+        }
+#endif
 
         // Engine 2: Tier-0 Irregexp Bytecode VM
         var vmStatus = BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, captureRegisters, BacktrackBudget, deadlineTicks);
@@ -355,10 +828,45 @@ internal sealed class CompiledRegExpCore
             return linStatus == MatchStatus.Matched;
         }
 
-        if (_jitArtifact is null && Bytecode is { IsDeterministic: true }
-            && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
-                || DisableIlCompilation || MaxIlExpandedNodes <= 0
-                || !Polyfill.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+        if (Mode == RegExpExecutionMode.AutoTierUp)
+            TickAutoTierUp();
+
+        var jit = _jitArtifact;
+        if (jit is not null)
+        {
+            int regLenIl = (CaptureCount + 1) * 2;
+            Span<int> regsIl = regLenIl <= 64 ? stackalloc int[regLenIl] : new int[regLenIl];
+            var ilStatus = RunIl(jit, text, startIndex, sticky, regsIl, deadlineTicks);
+            if (ilStatus == MatchStatus.Matched) return true;
+            if (ilStatus == MatchStatus.NoMatch) return false;
+            if (ilStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            return ExecuteLinearFallback(text, startIndex, sticky, regsIl, deadlineTicks, matchTimeout);
+        }
+
+#if !NETSTANDARD2_0
+        var mj = _microJitArtifact;
+        if (mj is not null)
+        {
+            // Short-string guardrail under AutoTierUp: deterministic Tier-0 Bytecode VM avoids the ~50ns
+            // managed->native transition on tiny inputs (< 64 chars) until hot patterns promote to Tier-2 IL.
+            if (Mode == RegExpExecutionMode.AutoTierUp && text.Length < 64 && Bytecode is { IsDeterministic: true })
+            {
+                var shortStatus = BytecodeInterpreter.IsMatchDeterministic(Bytecode, text, startIndex, sticky, deadlineTicks);
+                if (shortStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+                return shortStatus == MatchStatus.Matched;
+            }
+
+            var mjStatus = RunMicroJitMatch(mj, text, startIndex, sticky, default, writeCaps: false, deadlineTicks);
+            if (mjStatus == MatchStatus.Matched) return true;
+            if (mjStatus == MatchStatus.NoMatch) return false;
+            if (mjStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+            int regLenFb = (CaptureCount + 1) * 2;
+            Span<int> regsFb = regLenFb <= 64 ? stackalloc int[regLenFb] : new int[regLenFb];
+            return ExecuteLinearFallback(text, startIndex, sticky, regsFb, deadlineTicks, matchTimeout);
+        }
+#endif
+
+        if (Bytecode is { IsDeterministic: true })
         {
             var detStatus = BytecodeInterpreter.IsMatchDeterministic(Bytecode, text, startIndex, sticky, deadlineTicks);
             if (detStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
@@ -367,7 +875,11 @@ internal sealed class CompiledRegExpCore
 
         int regLen = (CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-        return Execute(text, startIndex, sticky, regs, deadlineTicks, matchTimeout);
+        var vmStatus = BytecodeInterpreter.Execute(Bytecode!, text, startIndex, sticky, regs, BacktrackBudget, deadlineTicks);
+        if (vmStatus == MatchStatus.Matched) return true;
+        if (vmStatus == MatchStatus.NoMatch) return false;
+        if (vmStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
+        return ExecuteLinearFallback(text, startIndex, sticky, regs, deadlineTicks, matchTimeout);
     }
 
     public int CountMatchesFast(
@@ -397,12 +909,22 @@ internal sealed class CompiledRegExpCore
             return specCount;
         }
 
-        // When dynamic IL isn't active (NativeAOT / !IsDynamicCodeSupported, DisableIlCompilation, Interpreted, or IL-ineligible),
-        // run BytecodeInterpreter.CountMatches directly to reuse stack buffers across the entire haystack!
-        if (!_preferLinear && _jitArtifact is null
-            && (Mode == RegExpExecutionMode.Interpreted || _tierUpState == 2
-                || DisableIlCompilation || MaxIlExpandedNodes <= 0
-                || !Polyfill.IsDynamicCodeSupported || DisableDynamicCodeForTesting))
+        if (Mode == RegExpExecutionMode.AutoTierUp)
+            TickAutoTierUp();
+
+#if !NETSTANDARD2_0
+        // Whole-corpus native MicroJit count loop (single managed->native transition for the entire haystack!)
+        var mj = _microJitArtifact;
+        if (!_preferLinear && _jitArtifact is null && mj is not null && deadlineTicks == 0)
+        {
+            int mjCount = RunMicroJitCount(mj, text, startIndex);
+            if (mjCount >= 0) return mjCount;
+        }
+#endif
+
+        // When neither IL nor MicroJit is active, run BytecodeInterpreter.CountMatches directly
+        // to reuse stack buffers across the entire haystack!
+        if (!_preferLinear && _jitArtifact is null && _microJitArtifact is null)
         {
             int bcCount = BytecodeInterpreter.CountMatches(Bytecode!, text, startIndex, BacktrackBudget, deadlineTicks);
             if (bcCount >= 0) return bcCount;
@@ -474,7 +996,7 @@ internal sealed class CompiledRegExpCore
 /// <summary>
 /// Full ECMAScript (ES2025 + Annex B) / V8-compatible Regular Expression Engine for .NET (netstandard2.0, net10.0, net11.0).
 /// Combines zero-compile SIMD fast paths, Tier-0 Irregexp Bytecode VM, Tier-1 DynamicMethod IL JIT,
-/// and a non-backtracking linear-time Lazy DFA / PikeVM fallback.
+/// MicroJit native x64/ARM64 compilation, and a non-backtracking linear-time Lazy DFA / PikeVM fallback.
 /// </summary>
 public sealed class RegExp
 {
@@ -507,13 +1029,20 @@ public sealed class RegExp
     public int CaptureCount => _core.CaptureCount;
     public TimeSpan MatchTimeout => _matchTimeout;
     public bool DisableIlCompilation => _core.DisableIlCompilation;
+    public bool DisableMicroJitCompilation => _core.DisableMicroJitCompilation;
     /// <summary>
     /// Returns true if the current runtime supports dynamic IL emission.
-    /// When false (e.g. NativeAOT), Regine automatically runs on Specialized SIMD + Bytecode VM + Lazy DFA.
+    /// When false (e.g. NativeAOT), Regine automatically runs on Specialized SIMD + Bytecode VM + MicroJit + Lazy DFA.
     /// </summary>
     public static bool IsDynamicCodeSupported => Polyfill.IsDynamicCodeSupported && !CompiledRegExpCore.DisableDynamicCodeForTesting;
 
+    /// <summary>
+    /// Returns true if the current OS and CPU support MicroJit native x86-64 / ARM64 machine-code generation.
+    /// </summary>
+    public static bool IsMicroJitSupported => MicroJitCompiler.IsSupported;
+
     public bool IsTier1Compiled => _core.IsTier1Compiled;
+    public bool IsMicroJitCompiled => _core.IsMicroJitCompiled;
     public PrefilterKind PrefilterKind => _core.Analyzed.Prefilter.Kind;
 
     public RegExp(string pattern, string flags = "")
@@ -724,6 +1253,16 @@ public sealed class RegExp
             }
             return _specialized.FindMatches(input, startIndex, destination);
         }
+
+#if !NETSTANDARD2_0
+        if (_core.Mode == RegExpExecutionMode.AutoTierUp && !_core.PreferLinear && !_core.IsTier1Compiled)
+            _core.TickAutoTierUp();
+
+        if (!_core.PreferLinear && !_core.IsTier1Compiled && _core.ActiveMicroJit is { } mj)
+        {
+            return _core.FindMatchesMicroJit(mj, input, startIndex, destination, _deferredDeadlineTicks, _matchTimeout);
+        }
+#endif
 
         int regLen = (_core.CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
