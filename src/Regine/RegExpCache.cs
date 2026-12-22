@@ -16,6 +16,7 @@ public static class RegExpCache
 {
     public const int DefaultMaxSize = 1024;
     public const int DefaultIlMaxSize = 256;
+    public const int DefaultMicroJitMaxSize = 256;
 
     private sealed class BytecodeCacheEntry
     {
@@ -24,9 +25,11 @@ public static class RegExpCache
         public readonly RegExpFlags Flags;
         public readonly RegExpExecutionMode Mode;
         public readonly bool DisableIl;
+        public readonly bool DisableMicroJit;
         public readonly int MaxIlExpandedNodes;
         public readonly int BacktrackBudget;
         public readonly int TierUpThreshold;
+        public readonly int IlTierUpThreshold;
         public readonly CompiledRegExpCore Core;
 
         public BytecodeCacheEntry(ulong hash, string pattern, RegExpFlags flags, RegExpOptions options, CompiledRegExpCore core)
@@ -36,9 +39,11 @@ public static class RegExpCache
             Flags = flags;
             Mode = options.ExecutionMode;
             DisableIl = options.DisableIlCompilation;
+            DisableMicroJit = options.DisableMicroJitCompilation;
             MaxIlExpandedNodes = options.MaxIlExpandedNodes;
             BacktrackBudget = options.BacktrackBudget;
             TierUpThreshold = options.TierUpThreshold;
+            IlTierUpThreshold = options.IlTierUpThreshold;
             Core = core;
         }
     }
@@ -69,11 +74,36 @@ public static class RegExpCache
         }
     }
 
+    private sealed class MicroJitCacheEntry
+    {
+        public readonly ulong Hash;
+        public readonly string Pattern;
+        public readonly RegExpFlags Flags;
+        public readonly CompiledMicroJitArtifact Artifact;
+        public readonly CompiledRegExpCore? Owner;
+
+        public MicroJitCacheEntry(
+            ulong hash,
+            string pattern,
+            RegExpFlags flags,
+            CompiledMicroJitArtifact artifact,
+            CompiledRegExpCore? owner)
+        {
+            Hash = hash;
+            Pattern = pattern;
+            Flags = flags;
+            Artifact = artifact;
+            Owner = owner;
+        }
+    }
+
     private const int IlAssociativity = 4;
 
     private static volatile BytecodeCacheEntry?[] s_bytecodeTable = new BytecodeCacheEntry?[DefaultMaxSize];
     private static volatile IlCacheEntry?[] s_ilTable = new IlCacheEntry?[DefaultIlMaxSize];
     private static int s_ilEvictClock;
+    private static volatile MicroJitCacheEntry?[] s_microJitTable = new MicroJitCacheEntry?[DefaultMicroJitMaxSize];
+    private static int s_microJitEvictClock;
 
     /// <summary>
     /// Number of direct-mapped slots in the Bytecode / Core cache (default 1024). Setting to 0 disables caching.
@@ -105,6 +135,22 @@ public static class RegExpCache
         }
     }
 
+    /// <summary>
+    /// Number of slots in the MicroJit native code cache (default 256).
+    /// Bounds the number of live cached native <c>CompiledModule</c> instances; evicted artifacts are deterministically
+    /// disposed via atomic reference counting once in-flight calls complete. Setting to 0 disables MicroJit caching.
+    /// </summary>
+    public static int MicroJitMaxSize
+    {
+        get => s_microJitTable.Length;
+        set
+        {
+            int newSize = Math.Max(0, value);
+            var old = Interlocked.Exchange(ref s_microJitTable, newSize > 0 ? new MicroJitCacheEntry?[newSize] : []);
+            EvictAllMicroJitEntries(old);
+        }
+    }
+
     /// <summary>Approximate number of currently occupied slots in the Bytecode cache.</summary>
     public static int Count
     {
@@ -131,11 +177,25 @@ public static class RegExpCache
         }
     }
 
-    /// <summary>Clears both the Bytecode cache and the Tier-1 IL cache (evicting live IL artifacts for GC).</summary>
+    /// <summary>Approximate number of currently occupied slots in the MicroJit native code cache.</summary>
+    public static int MicroJitCount
+    {
+        get
+        {
+            var table = s_microJitTable;
+            int count = 0;
+            for (int i = 0; i < table.Length; i++)
+                if (Volatile.Read(ref table[i]) is not null) count++;
+            return count;
+        }
+    }
+
+    /// <summary>Clears the Bytecode, Tier-1 IL, and MicroJit native caches (releasing native memory deterministically).</summary>
     public static void Clear()
     {
         ClearBytecodeCache();
         ClearIlCache();
+        ClearMicroJitCache();
     }
 
     /// <summary>Clears only the Bytecode / Core cache.</summary>
@@ -152,6 +212,12 @@ public static class RegExpCache
         EvictAllIlEntries(s_ilTable);
     }
 
+    /// <summary>Clears only the MicroJit cache, evicting and deterministically disposing cached native modules.</summary>
+    public static void ClearMicroJitCache()
+    {
+        EvictAllMicroJitEntries(s_microJitTable);
+    }
+
     private static void EvictAllIlEntries(IlCacheEntry?[] table)
     {
         for (int i = 0; i < table.Length; i++)
@@ -159,6 +225,19 @@ public static class RegExpCache
             var prev = Interlocked.Exchange(ref table[i], null);
             if (prev is not null)
                 prev.Owner?.EvictIl(prev.Artifact);
+        }
+    }
+
+    private static void EvictAllMicroJitEntries(MicroJitCacheEntry?[] table)
+    {
+        for (int i = 0; i < table.Length; i++)
+        {
+            var prev = Interlocked.Exchange(ref table[i], null);
+            if (prev is not null)
+            {
+                prev.Owner?.EvictMicroJit(prev.Artifact);
+                prev.Artifact.ReleaseOwner();
+            }
         }
     }
 
@@ -178,9 +257,11 @@ public static class RegExpCache
             && entry.Flags == flags
             && entry.Mode == options.ExecutionMode
             && entry.DisableIl == options.DisableIlCompilation
+            && entry.DisableMicroJit == options.DisableMicroJitCompilation
             && entry.MaxIlExpandedNodes == options.MaxIlExpandedNodes
             && entry.BacktrackBudget == options.BacktrackBudget
             && entry.TierUpThreshold == options.TierUpThreshold
+            && entry.IlTierUpThreshold == options.IlTierUpThreshold
             && string.Equals(entry.Pattern, pattern, StringComparison.Ordinal))
         {
             return entry.Core;
@@ -278,6 +359,84 @@ public static class RegExpCache
         }
     }
 
+    internal static CompiledMicroJitArtifact? TryGetCachedMicroJit(
+        string pattern,
+        RegExpFlags flags)
+    {
+        var table = s_microJitTable;
+        int len = table.Length;
+        if (len == 0) return null;
+
+        ulong hash = HashMicroJitKey(pattern, flags);
+        GetIlSetRange(hash, len, out int setBase, out int ways);
+
+        for (int w = 0; w < ways; w++)
+        {
+            int slot = setBase + w;
+            var entry = Volatile.Read(ref table[slot]);
+            if (entry is not null
+                && entry.Hash == hash
+                && entry.Flags == flags
+                && string.Equals(entry.Pattern, pattern, StringComparison.Ordinal))
+            {
+                if (entry.Artifact.TryAddOwner())
+                    return entry.Artifact;
+            }
+        }
+        return null;
+    }
+
+    internal static void StoreCachedMicroJit(
+        string pattern,
+        RegExpFlags flags,
+        CompiledMicroJitArtifact artifact,
+        CompiledRegExpCore owner)
+    {
+        var table = s_microJitTable;
+        int len = table.Length;
+        if (len == 0) return;
+
+        if (!artifact.TryAddOwner())
+            return;
+
+        ulong hash = HashMicroJitKey(pattern, flags);
+        GetIlSetRange(hash, len, out int setBase, out int ways);
+        var newEntry = new MicroJitCacheEntry(hash, pattern, flags, artifact, owner);
+
+        for (int w = 0; w < ways; w++)
+        {
+            int slot = setBase + w;
+            var existing = Volatile.Read(ref table[slot]);
+            if (existing is null)
+            {
+                if (Interlocked.CompareExchange(ref table[slot], newEntry, null) is null)
+                    return;
+            }
+            else if (existing.Hash == hash
+                && existing.Flags == flags
+                && string.Equals(existing.Pattern, pattern, StringComparison.Ordinal))
+            {
+                var prevSame = Interlocked.Exchange(ref table[slot], newEntry);
+                if (prevSame is not null)
+                {
+                    if (!ReferenceEquals(prevSame.Artifact, artifact) && !ReferenceEquals(prevSame.Owner, owner))
+                        prevSame.Owner?.EvictMicroJit(prevSame.Artifact);
+                    prevSame.Artifact.ReleaseOwner();
+                }
+                return;
+            }
+        }
+
+        int victimSlot = setBase + (int)((uint)Interlocked.Increment(ref s_microJitEvictClock) % (uint)ways);
+        var prev = Interlocked.Exchange(ref table[victimSlot], newEntry);
+        if (prev is not null)
+        {
+            if (!ReferenceEquals(prev.Artifact, artifact) && !ReferenceEquals(prev.Owner, owner))
+                prev.Owner?.EvictMicroJit(prev.Artifact);
+            prev.Artifact.ReleaseOwner();
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void GetIlSetRange(ulong hash, int tableLength, out int setBase, out int ways)
     {
@@ -304,9 +463,11 @@ public static class RegExpCache
         ulong seed = ((ulong)(uint)flags)
             | ((ulong)(byte)options.ExecutionMode << 16)
             | ((options.DisableIlCompilation ? 1UL : 0UL) << 24)
+            | ((options.DisableMicroJitCompilation ? 1UL : 0UL) << 25)
             | ((ulong)(uint)options.MaxIlExpandedNodes << 32);
         seed ^= ((ulong)(uint)options.BacktrackBudget * 0x9E3779B97F4A7C15UL)
-            ^ Polyfill.RotateLeft((ulong)(uint)options.TierUpThreshold, 19);
+            ^ Polyfill.RotateLeft((ulong)(uint)options.TierUpThreshold, 19)
+            ^ Polyfill.RotateLeft((ulong)(uint)options.IlTierUpThreshold, 37);
         return XxHash64(MemoryMarshal.AsBytes(pattern.AsSpan()), seed);
     }
 
@@ -314,6 +475,13 @@ public static class RegExpCache
     private static ulong HashIlKey(string pattern, RegExpFlags flags, int maxIlExpandedNodes)
     {
         ulong seed = ((ulong)(uint)flags) | ((ulong)(uint)maxIlExpandedNodes << 32);
+        return XxHash64(MemoryMarshal.AsBytes(pattern.AsSpan()), seed);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong HashMicroJitKey(string pattern, RegExpFlags flags)
+    {
+        ulong seed = ((ulong)(uint)flags) ^ 0x517CC1B727220A95UL;
         return XxHash64(MemoryMarshal.AsBytes(pattern.AsSpan()), seed);
     }
 

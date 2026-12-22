@@ -392,6 +392,8 @@ process.stdout.write(JSON.stringify(out));
         {
             ("Default", RegExpOptions.Default),
             ("Interpreted", RegExpOptions.Interpreted),
+            ("NoIl", RegExpOptions.NoIl),
+            ("MicroJit", RegExpOptions.MicroJit),
             ("CompiledTier1", RegExpOptions.Compiled),
             ("Linear", RegExpOptions.Linear),
         };
@@ -434,20 +436,19 @@ process.stdout.write(JSON.stringify(out));
                     continue;
                 }
 
-                // Run twice in Default mode to exercise both Tier-0 and Tier-1 tier-up!
+                // Run repeatedly in Default/NoIl modes to exercise Tier-0 -> Tier-1 MicroJit -> Tier-2 IL tier-up!
                 RegExpMatch? m = null;
                 try
                 {
                     m = re.Exec(tc.Input);
-                    if (modeName == "Default")
+                    if (modeName is "Default" or "NoIl")
                     {
-                        // Also trigger tier-up and re-verify!
-                        re.LastIndex = 0;
-                        _ = re.Exec(tc.Input);
-                        re.LastIndex = 0;
-                        _ = re.Exec(tc.Input);
-                        re.LastIndex = 0;
-                        m = re.Exec(tc.Input);
+                        int warmRuns = modeName == "Default" ? RegExpOptions.DefaultIlTierUpThreshold + 2 : RegExpOptions.DefaultTierUpThreshold + 2;
+                        for (int w = 0; w < warmRuns; w++)
+                        {
+                            re.LastIndex = 0;
+                            m = re.Exec(tc.Input);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -526,5 +527,98 @@ process.stdout.write(JSON.stringify(out));
         }
 
         Assert.True(failures.Count == 0, $"{failures.Count} V8 differential mismatch(es):\n" + string.Join("\n", failures.Take(30)));
+    }
+
+    [Theory]
+    [MemberData(nameof(TestExecutionModes.AllModes), MemberType = typeof(TestExecutionModes))]
+    public void AllExecutionModesMatchInterpretedAcrossAllConformanceCases(string mode)
+    {
+        if (mode == "Interpreted")
+            return;
+
+        var modeOpts = TestExecutionModes.GetOptions(mode, useCache: false);
+        var interpOpts = RegExpOptions.Interpreted with { UseCache = false };
+        var failures = new List<string>();
+
+        for (int i = 0; i < ConformanceCases.Length; i++)
+        {
+            var tc = ConformanceCases[i];
+
+            RegExp? reInterp = null;
+            bool interpSyntaxError = false;
+            try { reInterp = new RegExp(tc.Pattern, tc.Flags, interpOpts); }
+            catch (RegExpSyntaxException) { interpSyntaxError = true; }
+
+            RegExp? reMode = null;
+            bool modeSyntaxError = false;
+            try { reMode = new RegExp(tc.Pattern, tc.Flags, modeOpts); }
+            catch (RegExpSyntaxException) { modeSyntaxError = true; }
+
+            if (interpSyntaxError != modeSyntaxError)
+            {
+                failures.Add($"[{i}] ({mode}) /{tc.Pattern}/{tc.Flags}: SyntaxError mismatch (Interp={interpSyntaxError}, {mode}={modeSyntaxError})");
+                continue;
+            }
+            if (interpSyntaxError)
+                continue;
+
+            var exp = reInterp!.Exec(tc.Input);
+            RegExpMatch? act = reMode!.Exec(tc.Input);
+
+            // In AutoTierUp / NoIl, exercise Tier-1 MicroJit and Tier-2 IL transitions too
+            if (mode == "AutoTierUp")
+            {
+                for (int w = 0; w < RegExpOptions.DefaultTierUpThreshold + 1; w++) { reMode.LastIndex = 0; act = reMode.Exec(tc.Input); }
+                CompareMatch(failures, i, $"{mode}@Tier1", tc, exp, act);
+                for (int w = 0; w < RegExpOptions.DefaultIlTierUpThreshold + 1; w++) { reMode.LastIndex = 0; act = reMode.Exec(tc.Input); }
+            }
+            else if (mode == "NoIl")
+            {
+                for (int w = 0; w < RegExpOptions.DefaultTierUpThreshold + 1; w++) { reMode.LastIndex = 0; act = reMode.Exec(tc.Input); }
+            }
+
+            CompareMatch(failures, i, mode, tc, exp, act);
+
+            // Also verify IsMatch and Count parity
+            if (reInterp.IsMatch(tc.Input) != reMode.IsMatch(tc.Input))
+                failures.Add($"[{i}] ({mode}) /{tc.Pattern}/{tc.Flags}: IsMatch mismatch");
+            if (reInterp.Count(tc.Input) != reMode.Count(tc.Input))
+                failures.Add($"[{i}] ({mode}) /{tc.Pattern}/{tc.Flags}: Count mismatch (Interp={reInterp.Count(tc.Input)}, {mode}={reMode.Count(tc.Input)})");
+        }
+
+        Assert.True(failures.Count == 0, $"{failures.Count} cross-mode parity mismatch(es) for {mode}:\n" + string.Join("\n", failures.Take(30)));
+    }
+
+    private static void CompareMatch(List<string> failures, int idx, string mode, TestCase tc, RegExpMatch? exp, RegExpMatch? act)
+    {
+        if (exp is null && act is null) return;
+        if (exp is null)
+        {
+            failures.Add($"[{idx}] ({mode}) /{tc.Pattern}/{tc.Flags}: Expected null, got '{act!.Value}' at {act.Index}");
+            return;
+        }
+        if (act is null)
+        {
+            failures.Add($"[{idx}] ({mode}) /{tc.Pattern}/{tc.Flags}: Expected '{exp.Value}' at {exp.Index}, got null");
+            return;
+        }
+        if (exp.Index != act.Index || exp.Value != act.Value || exp.GroupCount != act.GroupCount)
+        {
+            failures.Add($"[{idx}] ({mode}) /{tc.Pattern}/{tc.Flags}: Match mismatch. Expected '{exp.Value}'@{exp.Index} ({exp.GroupCount}g), got '{act.Value}'@{act.Index} ({act.GroupCount}g)");
+            return;
+        }
+        for (int g = 0; g < exp.GroupCount; g++)
+        {
+            if (exp.GetGroupValue(g) != act.GetGroupValue(g))
+                failures.Add($"[{idx}] ({mode}) /{tc.Pattern}/{tc.Flags}: Group[{g}] mismatch. Expected '{exp.GetGroupValue(g) ?? "<null>"}', got '{act.GetGroupValue(g) ?? "<null>"}'");
+        }
+        if (exp.Indices is not null && act.Indices is not null)
+        {
+            for (int k = 0; k < exp.Indices.Length; k++)
+            {
+                if (exp.Indices[k] != act.Indices[k])
+                    failures.Add($"[{idx}] ({mode}) /{tc.Pattern}/{tc.Flags}: Indices[{k}] mismatch.");
+            }
+        }
     }
 }

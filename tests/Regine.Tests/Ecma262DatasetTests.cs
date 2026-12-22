@@ -233,7 +233,8 @@ public class Ecma262DatasetTests
 
         var defaultOpts = new RegExpOptions { MatchTimeout = TimeSpan.FromSeconds(5), UseCache = false };
         var noIlOpts = new RegExpOptions { DisableIlCompilation = true, MatchTimeout = TimeSpan.FromSeconds(5), UseCache = false };
-        bool alsoCheckNoIl = fileName is "hand-written.jsonl" or "start-searches.jsonl" or "anchored-lists.jsonl" or "backreferences.jsonl" or "lookarounds.jsonl";
+        var microJitOpts = new RegExpOptions { ExecutionMode = RegExpExecutionMode.MicroJit, MatchTimeout = TimeSpan.FromSeconds(5), UseCache = false };
+        bool alsoCheckAltModes = fileName is "hand-written.jsonl" or "start-searches.jsonl" or "anchored-lists.jsonl" or "backreferences.jsonl" or "lookarounds.jsonl";
 
         Parallel.For(0, lines.Length, idx =>
         {
@@ -253,11 +254,15 @@ public class Ecma262DatasetTests
                 Interlocked.Increment(ref totalValidChecks);
                 RegExp? re = null;
                 RegExp? reNoIl = null;
+                RegExp? reMicroJit = null;
                 try
                 {
                     re = new RegExp(rec.Pattern, flags, defaultOpts);
-                    if (alsoCheckNoIl)
+                    if (alsoCheckAltModes)
+                    {
                         reNoIl = new RegExp(rec.Pattern, flags, noIlOpts);
+                        reMicroJit = new RegExp(rec.Pattern, flags, microJitOpts);
+                    }
                 }
                 catch (RegExpSyntaxException)
                 {
@@ -320,6 +325,16 @@ public class Ecma262DatasetTests
                             if (actualNoIl != expected.Value)
                             {
                                 RecordFailure(ref matchFailures, $"[{fileName}:{lineNo}] ({grammar} NoIl t={t}) /{EscapeForLog(rec.Pattern)}/{flags} on \"{EscapeForLog(test.Text)}\": expected {expected.Value}, got {actualNoIl}");
+                                break;
+                            }
+                        }
+
+                        if (reMicroJit is not null)
+                        {
+                            bool actualMj = reMicroJit.IsMatch(test.Text.AsSpan());
+                            if (actualMj != expected.Value)
+                            {
+                                RecordFailure(ref matchFailures, $"[{fileName}:{lineNo}] ({grammar} MicroJit t={t}) /{EscapeForLog(rec.Pattern)}/{flags} on \"{EscapeForLog(test.Text)}\": expected {expected.Value}, got {actualMj}");
                                 break;
                             }
                         }
