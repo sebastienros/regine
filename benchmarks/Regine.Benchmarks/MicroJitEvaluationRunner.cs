@@ -14,7 +14,21 @@ namespace Regine.Benchmarks;
 /// </summary>
 public static class MicroJitEvaluationRunner
 {
-    private readonly record struct EvalCase(string Name, string Pattern, string Flags, string ShortInput);
+    private readonly struct EvalCase
+    {
+        public readonly string Name;
+        public readonly string Pattern;
+        public readonly string Flags;
+        public readonly string ShortInput;
+
+        public EvalCase(string name, string pattern, string flags, string shortInput)
+        {
+            Name = name;
+            Pattern = pattern;
+            Flags = flags;
+            ShortInput = shortInput;
+        }
+    }
 
     private static readonly EvalCase[] Cases =
     [
