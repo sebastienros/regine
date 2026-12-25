@@ -365,37 +365,71 @@ public static class MicroJitCompiler
         var argBudget = fn.ArgI32(2);
         var argWriteCaps = fn.ArgI32(3);
 
-        // Register-pinned hot locals (first 4 locals get pinned in hardware registers on x64 & ARM64!)
+        bool dynamicCapRegion = program.CaptureCount > 0 && !needsCapsForExecution;
+        int constCapRegionBytes = needsCapsForExecution ? capRegsBytes : 0;
+        int constLoopBase = constCapRegionBytes;
+        int constBtBase = constCapRegionBytes + loopRegsBytes;
+        bool alwaysHasScratch = needsBacktrack || loopRegCount > 0 || (program.CaptureCount > 0 && needsCapsForExecution);
+        bool needsFailAdv = program.Prefilter.Kind == PrefilterKind.InnerLiteralWithPrefixClass
+            && program.Prefilter.SkipPastInnerLiteralOnFail;
+
+        // Hot locals (MicroJit pins the highest loop-depth-weighted locals into hardware registers on x64 & ARM64)
         var locPos = fn.DeclareLocalI32();        // Current cursor during match attempt
         var locSearchPos = fn.DeclareLocalI32();  // Next candidate search position
         var locCand = fn.DeclareLocalI32();       // Current candidate start position
-        var locFailAdv = fn.DeclareLocalI32();    // Advance position on candidate mismatch
+        LocalI32? locFailAdv = needsFailAdv ? fn.DeclareLocalI32() : null;
 
         // Secondary locals
         var locCount = fn.DeclareLocalI32();      // Match count (ModeCountMatches)
         LocalI32 locBtTop = default;
-        LocalI32 locBtBase = default;
+        LocalI32? locBtBase = null;
         LocalI32 locBtLimit = default;
         LocalI32 locBudget = default;
         LocalI32 locBtAux = default;
-        LocalI32 locLoopBase = default;
+        LocalI32? locLoopBase = null;
 
-        bool usesScratch = needsBacktrack || loopRegCount > 0 || program.CaptureCount > 0;
         if (needsBacktrack)
         {
             locBtTop = fn.DeclareLocalI32();
-            locBtBase = fn.DeclareLocalI32();
+            if (dynamicCapRegion)
+                locBtBase = fn.DeclareLocalI32();
             locBtLimit = fn.DeclareLocalI32();
             locBudget = fn.DeclareLocalI32();
             locBtAux = fn.DeclareLocalI32();
         }
-        if (loopRegCount > 0)
+        if (loopRegCount > 0 && dynamicCapRegion)
         {
             locLoopBase = fn.DeclareLocalI32();
         }
 
+        // Dominating entry block (before the first branch/label):
+        // - BufLen(bufText) (and BufLen(bufScratch) when always bound) hoists MicroJit's immutable
+        //   BufferCount existence checks across the entire function.
+        // - Storing entry locals before the first branch lets MicroJit elide prologue zero-initialization.
         var textLen = fn.ShrU(fn.BufLen(bufText), fn.ConstI32(1));
+        ValI32? entryScratchLen = alwaysHasScratch ? fn.BufLen(bufScratch) : null;
         int minLen = program.MinMatchLength;
+
+        fn.StoreLocal(locSearchPos, argStart);
+        fn.StoreLocal(locCount, fn.ConstI32(0));
+
+        if (needsBacktrack || loopRegCount > 0)
+        {
+            if (dynamicCapRegion)
+            {
+                var capRegionBytes = fn.Select(argWriteCaps, fn.ConstI32(capRegsBytes), fn.ConstI32(0));
+                if (locLoopBase.HasValue)
+                    fn.StoreLocal(locLoopBase.Value, capRegionBytes);
+                if (locBtBase.HasValue)
+                    fn.StoreLocal(locBtBase.Value, loopRegsBytes == 0 ? capRegionBytes : fn.Add(capRegionBytes, fn.ConstI32(loopRegsBytes)));
+            }
+
+            if (needsBacktrack)
+            {
+                fn.StoreLocal(locBtLimit, entryScratchLen!.Value);
+                fn.StoreLocal(locBudget, argBudget);
+            }
+        }
 
         var lblOuterLoop = fn.DefineLabel();
         var lblBodyEntry = fn.DefineLabel();
@@ -428,41 +462,11 @@ public static class MicroJitCompiler
         fn.BranchIfTrue(fn.LtS(argStart, fn.ConstI32(0)), lblOuterDone);
         fn.BranchIfTrue(fn.GtS(fn.Add(argStart, fn.ConstI32(minLen)), textLen), lblOuterDone);
 
-        fn.StoreLocal(locSearchPos, argStart);
-        fn.StoreLocal(locCount, fn.ConstI32(0));
+        ValI32 GetBtBase() => locBtBase.HasValue ? fn.LoadLocal(locBtBase.Value) : fn.ConstI32(constBtBase);
 
-        // Compute dynamic scratch offsets once at entry
-        if (usesScratch && (needsBacktrack || loopRegCount > 0))
-        {
-            ValI32 capRegionBytes;
-            if (program.CaptureCount == 0)
-            {
-                capRegionBytes = fn.ConstI32(0);
-            }
-            else if (needsCapsForExecution)
-            {
-                capRegionBytes = fn.ConstI32(capRegsBytes);
-            }
-            else
-            {
-                var tmpCap = fn.DeclareLocalI32();
-                fn.IfElse(
-                    fn.Ne(argWriteCaps, fn.ConstI32(0)),
-                    () => fn.StoreLocal(tmpCap, fn.ConstI32(capRegsBytes)),
-                    () => fn.StoreLocal(tmpCap, fn.ConstI32(0)));
-                capRegionBytes = fn.LoadLocal(tmpCap);
-            }
-
-            if (loopRegCount > 0)
-                fn.StoreLocal(locLoopBase, capRegionBytes);
-
-            if (needsBacktrack)
-            {
-                fn.StoreLocal(locBtBase, fn.Add(capRegionBytes, fn.ConstI32(loopRegsBytes)));
-                fn.StoreLocal(locBtLimit, fn.BufLen(bufScratch));
-                fn.StoreLocal(locBudget, argBudget);
-            }
-        }
+        ValI32 GetLoopRegOffset(int regIdx) => locLoopBase.HasValue
+            ? fn.Add(fn.LoadLocal(locLoopBase.Value), fn.ConstI32(regIdx * 4))
+            : fn.ConstI32(constLoopBase + regIdx * 4);
 
         // Helper to push a 3-int (12-byte) backtrack entry with overflow check
         void EmitPushBt(ValI32 kindOrTarget, ValI32 field1, ValI32 field2)
@@ -489,7 +493,7 @@ public static class MicroJitCompiler
                     var oldVal = fn.BufLoadI32(bufScratch, fn.ConstI32(byteOff));
                     fn.If(fn.Ne(oldVal, newPos), () =>
                     {
-                        fn.If(fn.GtS(fn.LoadLocal(locBtTop), fn.LoadLocal(locBtBase)), () =>
+                        fn.If(fn.GtS(fn.LoadLocal(locBtTop), GetBtBase()), () =>
                             EmitPushBt(fn.ConstI32(BtKindUndoCapture), fn.ConstI32(regIdx), oldVal));
                         fn.BufStoreI32(bufScratch, fn.ConstI32(byteOff), newPos);
                     });
@@ -506,17 +510,19 @@ public static class MicroJitCompiler
                 fn.If(fn.Ne(argWriteCaps, fn.ConstI32(0)), EmitBody);
         }
 
-        // Shared scratch locals for assertions / loops
+        // Shared scratch locals for assertions / loops (keeps local count compact for register pinning)
         LocalI32? sharedPrevW = null;
         LocalI32? sharedNextW = null;
         LocalI32? sharedTmpA = null;
         LocalI32? sharedTmpB = null;
+        LocalI32? sharedLoopStart = null;
+        LocalI32? sharedSkipStart = null;
+        LocalI32? sharedSkipLimit = null;
 
         // Sticky mode fast entry: skip prefilter and test only argStart
         fn.If(fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeMatchSticky)), () =>
         {
             fn.StoreLocal(locCand, argStart);
-            fn.StoreLocal(locFailAdv, fn.Add(textLen, fn.ConstI32(1)));
             fn.Jump(lblBodyEntry);
         });
 
@@ -533,7 +539,7 @@ public static class MicroJitCompiler
         fn.StoreLocal(locPos, fn.LoadLocal(locCand));
         if (needsBacktrack)
         {
-            fn.StoreLocal(locBtTop, fn.LoadLocal(locBtBase));
+            fn.StoreLocal(locBtTop, GetBtBase());
             // In CountMatches mode, reset backtrack budget per candidate (matching BytecodeInterpreter.CountMatches)
             fn.If(fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeCountMatches)), () =>
                 fn.StoreLocal(locBudget, argBudget));
@@ -755,7 +761,7 @@ public static class MicroJitCompiler
                     int min = code[ip + 1];
                     int max = code[ip + 2];
                     var cc = program.CharClasses[ccIdx];
-                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, failLabel, GetCcBitmap, GetCcTable);
+                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, failLabel, GetCcBitmap, GetCcTable, ref sharedSkipStart, ref sharedSkipLimit);
                     break;
                 }
 
@@ -768,13 +774,14 @@ public static class MicroJitCompiler
                     var cc = program.CharClasses[ccIdx];
                     var afterLbl = ipLabels[ipToIndex[afterIp]];
 
-                    var locStart = fn.DeclareLocalI32();
+                    sharedLoopStart ??= fn.DeclareLocalI32();
+                    var locStart = sharedLoopStart.Value;
                     fn.StoreLocal(locStart, fn.LoadLocal(locPos));
 
-                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable);
+                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable, ref sharedSkipStart, ref sharedSkipLimit);
 
                     var matchEndP = fn.LoadLocal(locPos);
-                    var minEnd = fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
+                    var minEnd = min == 0 ? fn.LoadLocal(locStart) : fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
 
                     var lblResume = fn.DefineLabel();
                     int resumeBtIdx = RegisterBtTarget(lblResume);
@@ -800,13 +807,14 @@ public static class MicroJitCompiler
                     var cc = program.CharClasses[ccIdx];
                     var afterLbl = ipLabels[ipToIndex[afterIp]];
 
-                    var locStart = fn.DeclareLocalI32();
+                    sharedLoopStart ??= fn.DeclareLocalI32();
+                    var locStart = sharedLoopStart.Value;
                     fn.StoreLocal(locStart, fn.LoadLocal(locPos));
 
-                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable);
+                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable, ref sharedSkipStart, ref sharedSkipLimit);
 
                     var maxEnd = fn.LoadLocal(locPos);
-                    var minEnd = fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
+                    var minEnd = min == 0 ? fn.LoadLocal(locStart) : fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
                     fn.StoreLocal(locPos, minEnd);
 
                     var lblResume = fn.DefineLabel();
@@ -834,22 +842,22 @@ public static class MicroJitCompiler
                     var cc = program.CharClasses[ccIdx];
                     var afterLbl = ipLabels[ipToIndex[afterIp]];
 
-                    var locStart = fn.DeclareLocalI32();
+                    sharedLoopStart ??= fn.DeclareLocalI32();
+                    var locStart = sharedLoopStart.Value;
                     fn.StoreLocal(locStart, fn.LoadLocal(locPos));
 
-                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable);
+                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable, ref sharedSkipStart, ref sharedSkipLimit);
 
                     var maxEnd = fn.LoadLocal(locPos);
-                    var minPos = fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
-                    var locScan = fn.DeclareLocalI32();
-                    var locMin = fn.DeclareLocalI32();
+                    var minPos = min == 0 ? fn.LoadLocal(locStart) : fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min));
+                    sharedTmpA ??= fn.DeclareLocalI32();
+                    sharedTmpB ??= fn.DeclareLocalI32();
+                    var locScan = sharedTmpA.Value;
+                    var locMin = sharedTmpB.Value;
                     fn.StoreLocal(locMin, minPos);
 
                     // maxIncl = min(maxEnd, textLen - 1)
-                    fn.IfElse(
-                        fn.LtS(maxEnd, textLen),
-                        () => fn.StoreLocal(locScan, maxEnd),
-                        () => fn.StoreLocal(locScan, fn.Sub(textLen, fn.ConstI32(1))));
+                    fn.StoreLocal(locScan, fn.Select(fn.LtS(maxEnd, textLen), maxEnd, fn.Sub(textLen, fn.ConstI32(1))));
 
                     var lblScanBack = fn.DefineLabel();
                     var lblResume = fn.DefineLabel();
@@ -888,15 +896,18 @@ public static class MicroJitCompiler
                     var cc = program.CharClasses[ccIdx];
                     var afterLbl = ipLabels[ipToIndex[afterIp]];
 
-                    var locStart = fn.DeclareLocalI32();
+                    sharedLoopStart ??= fn.DeclareLocalI32();
+                    var locStart = sharedLoopStart.Value;
                     fn.StoreLocal(locStart, fn.LoadLocal(locPos));
 
-                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable);
+                    EmitSkipCharClassRun(fn, cc, ccIdx, bufText, textLen, locPos, min, max, lblBacktrackDispatch, GetCcBitmap, GetCcTable, ref sharedSkipStart, ref sharedSkipLimit);
 
-                    var locMaxEnd = fn.DeclareLocalI32();
+                    sharedTmpA ??= fn.DeclareLocalI32();
+                    sharedTmpB ??= fn.DeclareLocalI32();
+                    var locMaxEnd = sharedTmpA.Value;
+                    var locScanFrom = sharedTmpB.Value;
                     fn.StoreLocal(locMaxEnd, fn.LoadLocal(locPos));
-                    var locScanFrom = fn.DeclareLocalI32();
-                    fn.StoreLocal(locScanFrom, fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min)));
+                    fn.StoreLocal(locScanFrom, min == 0 ? fn.LoadLocal(locStart) : fn.Add(fn.LoadLocal(locStart), fn.ConstI32(min)));
 
                     var lblFindStop = fn.DefineLabel();
                     var lblResume = fn.DefineLabel();
@@ -937,7 +948,7 @@ public static class MicroJitCompiler
                     {
                         void SaveLoopCapUndo()
                         {
-                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), fn.LoadLocal(locBtBase)), () =>
+                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), GetBtBase()), () =>
                             {
                                 int r0 = capIndex * 2;
                                 EmitPushBt(fn.ConstI32(BtKindUndoCapture), fn.ConstI32(r0), fn.BufLoadI32(bufScratch, fn.ConstI32(r0 * 4)));
@@ -948,8 +959,13 @@ public static class MicroJitCompiler
                         else fn.If(fn.Ne(argWriteCaps, fn.ConstI32(0)), SaveLoopCapUndo);
                     }
 
-                    LocalI32? locLoopStart = min > 0 ? fn.DeclareLocalI32() : null;
-                    if (locLoopStart.HasValue) fn.StoreLocal(locLoopStart.Value, fn.LoadLocal(locPos));
+                    LocalI32? locLoopStart = null;
+                    if (min > 0)
+                    {
+                        sharedLoopStart ??= fn.DeclareLocalI32();
+                        locLoopStart = sharedLoopStart.Value;
+                        fn.StoreLocal(locLoopStart.Value, fn.LoadLocal(locPos));
+                    }
 
                     var lblAltLoop = fn.DefineLabel();
                     var lblAltDone = fn.DefineLabel();
@@ -1069,12 +1085,12 @@ public static class MicroJitCompiler
                     fn.If(fn.GtS(p, fn.ConstI32(0)), () =>
                     {
                         var pc = fn.BufLoadU16(bufText, fn.Shl(fn.Sub(p, fn.ConstI32(1)), fn.ConstI32(1)));
-                        EmitSetAsciiWordFlag(fn, pc, prevW);
+                        fn.StoreLocal(prevW, EmitIsAsciiWord(fn, pc));
                     });
                     fn.If(fn.LtS(p, textLen), () =>
                     {
                         var nc = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
-                        EmitSetAsciiWordFlag(fn, nc, nextW);
+                        fn.StoreLocal(nextW, EmitIsAsciiWord(fn, nc));
                     });
 
                     if (op == OpCode.AssertWordBoundary)
@@ -1261,13 +1277,13 @@ public static class MicroJitCompiler
                 {
                     int regIdx = code[ip];
                     int val = code[ip + 1];
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     if (needsBacktrack)
                     {
                         var oldVal = fn.BufLoadI32(bufScratch, off);
                         fn.If(fn.Ne(oldVal, fn.ConstI32(val)), () =>
                         {
-                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), fn.LoadLocal(locBtBase)), () =>
+                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), GetBtBase()), () =>
                                 EmitPushBt(fn.ConstI32(BtKindUndoLoopReg), fn.ConstI32(regIdx), oldVal));
                             fn.BufStoreI32(bufScratch, off, fn.ConstI32(val));
                         });
@@ -1282,14 +1298,14 @@ public static class MicroJitCompiler
                 case OpCode.SetLoopRegToPos:
                 {
                     int regIdx = code[ip];
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     var p = fn.LoadLocal(locPos);
                     if (needsBacktrack)
                     {
                         var oldVal = fn.BufLoadI32(bufScratch, off);
                         fn.If(fn.Ne(oldVal, p), () =>
                         {
-                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), fn.LoadLocal(locBtBase)), () =>
+                            fn.If(fn.GtS(fn.LoadLocal(locBtTop), GetBtBase()), () =>
                                 EmitPushBt(fn.ConstI32(BtKindUndoLoopReg), fn.ConstI32(regIdx), oldVal));
                             fn.BufStoreI32(bufScratch, off, p);
                         });
@@ -1304,11 +1320,11 @@ public static class MicroJitCompiler
                 case OpCode.IncLoopReg:
                 {
                     int regIdx = code[ip];
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     var oldVal = fn.BufLoadI32(bufScratch, off);
                     if (needsBacktrack)
                     {
-                        fn.If(fn.GtS(fn.LoadLocal(locBtTop), fn.LoadLocal(locBtBase)), () =>
+                        fn.If(fn.GtS(fn.LoadLocal(locBtTop), GetBtBase()), () =>
                             EmitPushBt(fn.ConstI32(BtKindUndoLoopReg), fn.ConstI32(regIdx), oldVal));
                     }
                     fn.BufStoreI32(bufScratch, off, fn.Add(oldVal, fn.ConstI32(1)));
@@ -1322,7 +1338,7 @@ public static class MicroJitCompiler
                     int targetIp = code[ip + 2];
                     if (hasBackwardJump && targetIp <= opOffsets[idx])
                         fn.CheckFuel(1);
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     fn.BranchIfTrue(fn.LtS(fn.BufLoadI32(bufScratch, off), fn.ConstI32(limit)), ipLabels[ipToIndex[targetIp]]);
                     break;
                 }
@@ -1334,7 +1350,7 @@ public static class MicroJitCompiler
                     int targetIp = code[ip + 2];
                     if (hasBackwardJump && targetIp <= opOffsets[idx])
                         fn.CheckFuel(1);
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     fn.BranchIfTrue(fn.GeS(fn.BufLoadI32(bufScratch, off), fn.ConstI32(limit)), ipLabels[ipToIndex[targetIp]]);
                     break;
                 }
@@ -1342,7 +1358,7 @@ public static class MicroJitCompiler
                 case OpCode.FailIfPosEqualsLoopReg:
                 {
                     int regIdx = code[ip];
-                    var off = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(regIdx * 4));
+                    var off = GetLoopRegOffset(regIdx);
                     fn.BranchIfTrue(fn.Eq(fn.LoadLocal(locPos), fn.BufLoadI32(bufScratch, off)), failLabel);
                     break;
                 }
@@ -1352,8 +1368,8 @@ public static class MicroJitCompiler
                     int iterReg = code[ip];
                     int min = code[ip + 1];
                     int emptyPosReg = code[ip + 2];
-                    var iterOff = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(iterReg * 4));
-                    var posOff = fn.Add(fn.LoadLocal(locLoopBase), fn.ConstI32(emptyPosReg * 4));
+                    var iterOff = GetLoopRegOffset(iterReg);
+                    var posOff = GetLoopRegOffset(emptyPosReg);
                     fn.If(fn.GeS(fn.BufLoadI32(bufScratch, iterOff), fn.ConstI32(min)), () =>
                         fn.BranchIfTrue(fn.Eq(fn.LoadLocal(locPos), fn.BufLoadI32(bufScratch, posOff)), failLabel));
                     break;
@@ -1364,8 +1380,9 @@ public static class MicroJitCompiler
                     var br = program.BackRefs[code[ip]];
                     int dir = code[ip + 1];
                     int capIdx = br.CaptureIndices[0];
-                    var capStart = fn.BufLoadI32(bufScratch, fn.ConstI32(capIdx * 8));
-                    var capEnd = fn.BufLoadI32(bufScratch, fn.ConstI32(capIdx * 8 + 4));
+                    var capWin = fn.CheckBufWindow(bufScratch, fn.ConstI32(capIdx * 8), 8);
+                    var capStart = fn.WindowLoadI32(capWin, 0);
+                    var capEnd = fn.WindowLoadI32(capWin, 4);
 
                     var lblBrDone = fn.DefineLabel();
                     fn.BranchIfTrue(fn.LtS(capStart, fn.ConstI32(0)), lblBrDone);
@@ -1418,7 +1435,7 @@ public static class MicroJitCompiler
         if (needsBacktrack && btTargets.Count > 0)
         {
             var top = fn.LoadLocal(locBtTop);
-            fn.BranchIfTrue(fn.LeS(top, fn.LoadLocal(locBtBase)), lblMatchFailed);
+            fn.BranchIfTrue(fn.LeS(top, GetBtBase()), lblMatchFailed);
             var newTop = fn.Sub(top, fn.ConstI32(BtEntryStrideBytes));
             fn.StoreLocal(locBtTop, newTop);
 
@@ -1442,7 +1459,11 @@ public static class MicroJitCompiler
             {
                 fn.If(fn.Eq(kindOrTarget, fn.ConstI32(BtKindUndoLoopReg)), () =>
                 {
-                    fn.BufStoreI32(bufScratch, fn.Add(fn.LoadLocal(locLoopBase), fn.Shl(field1, fn.ConstI32(2))), field2);
+                    var scaledReg = fn.Shl(field1, fn.ConstI32(2));
+                    var undoOff = locLoopBase.HasValue
+                        ? fn.Add(fn.LoadLocal(locLoopBase.Value), scaledReg)
+                        : (constLoopBase == 0 ? scaledReg : fn.Add(fn.ConstI32(constLoopBase), scaledReg));
+                    fn.BufStoreI32(bufScratch, undoOff, field2);
                     fn.Jump(lblBacktrackDispatch);
                 });
             }
@@ -1467,14 +1488,26 @@ public static class MicroJitCompiler
 
         // --- Candidate Match Failed ---
         fn.MarkLabel(lblMatchFailed);
-        fn.BranchIfTrue(fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeMatchSticky)), lblOuterDone);
-        var nextCand = fn.Add(fn.LoadLocal(locCand), fn.ConstI32(1));
-        var adv = fn.LoadLocal(locFailAdv);
-        fn.IfElse(
-            fn.GtS(adv, fn.LoadLocal(locCand)),
-            () => fn.StoreLocal(locSearchPos, adv),
-            () => fn.StoreLocal(locSearchPos, nextCand));
-        fn.Jump(lblOuterLoop);
+        if (program.Prefilter.Kind == PrefilterKind.StartAnchor)
+        {
+            fn.Jump(lblOuterDone);
+        }
+        else
+        {
+            fn.BranchIfTrue(fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeMatchSticky)), lblOuterDone);
+            var cand = fn.LoadLocal(locCand);
+            var nextCand = fn.Add(cand, fn.ConstI32(1));
+            if (locFailAdv.HasValue)
+            {
+                var adv = fn.LoadLocal(locFailAdv.Value);
+                fn.StoreLocal(locSearchPos, fn.Select(fn.GtS(adv, cand), adv, nextCand));
+            }
+            else
+            {
+                fn.StoreLocal(locSearchPos, nextCand);
+            }
+            fn.Jump(lblOuterLoop);
+        }
 
         // --- Candidate Match Succeeded ---
         fn.MarkLabel(lblMatchSucceeded);
@@ -1491,17 +1524,15 @@ public static class MicroJitCompiler
         // Global CountMatches mode: increment count, advance searchPos, continue outer loop!
         fn.MarkLabel(lblCountModeHit);
         fn.StoreLocal(locCount, fn.Add(fn.LoadLocal(locCount), fn.ConstI32(1)));
-        fn.IfElse(
-            fn.Eq(endP, candP),
-            () => fn.StoreLocal(locSearchPos, fn.Add(endP, fn.ConstI32(1))),
-            () => fn.StoreLocal(locSearchPos, endP));
+        fn.StoreLocal(locSearchPos, fn.Select(fn.Eq(endP, candP), fn.Add(endP, fn.ConstI32(1)), endP));
         fn.Jump(lblOuterLoop);
 
         // --- Outer Done ---
         fn.MarkLabel(lblOuterDone);
-        fn.If(fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeCountMatches)), () =>
-            fn.Return(fn.ToI64(fn.LoadLocal(locCount))));
-        fn.Return(fn.ConstI64(CompiledMicroJitArtifact.ResultNoMatch));
+        fn.Return(fn.Select(
+            fn.Eq(argMode, fn.ConstI32(CompiledMicroJitArtifact.ModeCountMatches)),
+            fn.ToI64(fn.LoadLocal(locCount)),
+            fn.ConstI64(CompiledMicroJitArtifact.ResultNoMatch)));
 
         // --- Error / Fallback Returns ---
         fn.MarkLabel(lblReturnBacktrackExceeded);
@@ -1510,7 +1541,8 @@ public static class MicroJitCompiler
         fn.MarkLabel(lblReturnStackOverflow);
         fn.Return(fn.ConstI64(CompiledMicroJitArtifact.ResultStackOverflow));
 
-        IrModule irModule = mb.Build(verify: true);
+        // JitCompiler.Compile unconditionally runs IrVerifier.Verify(irModule); avoid verifying twice!
+        IrModule irModule = mb.Build(verify: false);
         // RetainIr = false releases the entire managed IR graph right after native machine code emission!
         var compiled = JitCompiler.Compile(
             irModule,
@@ -1524,7 +1556,7 @@ public static class MicroJitCompiler
 
         return new CompiledMicroJitArtifact(
             compiled,
-            compiled.GetFunction("exec_regex"),
+            compiled.GetFunction(fn.FuncId),
             program.CaptureCount,
             program.LoopRegCount,
             needsBacktrack,
@@ -1580,7 +1612,7 @@ public static class MicroJitCompiler
         int minLen,
         LocalI32 locSearchPos,
         LocalI32 locCand,
-        LocalI32 locFailAdv,
+        LocalI32? locFailAdv,
         IrLabel lblDone,
         DataId? prefilterLitId,
         DataId? prefilterCcBmpId,
@@ -1590,13 +1622,11 @@ public static class MicroJitCompiler
         {
             case PrefilterKind.None:
                 fn.StoreLocal(locCand, fn.LoadLocal(locSearchPos));
-                fn.StoreLocal(locFailAdv, fn.Add(fn.LoadLocal(locSearchPos), fn.ConstI32(1)));
                 break;
 
             case PrefilterKind.StartAnchor:
                 fn.BranchIfTrue(fn.Ne(fn.LoadLocal(locSearchPos), fn.ConstI32(0)), lblDone);
                 fn.StoreLocal(locCand, fn.ConstI32(0));
-                fn.StoreLocal(locFailAdv, fn.Add(textLen, fn.ConstI32(1)));
                 break;
 
             case PrefilterKind.MultilineStartAnchor:
@@ -1606,14 +1636,12 @@ public static class MicroJitCompiler
                 fn.If(fn.Eq(sp, fn.ConstI32(0)), () =>
                 {
                     fn.StoreLocal(locCand, fn.ConstI32(0));
-                    fn.StoreLocal(locFailAdv, fn.ConstI32(1));
                     fn.Jump(lblGot);
                 });
                 var prevC = fn.BufLoadU16(bufText, fn.Shl(fn.Sub(sp, fn.ConstI32(1)), fn.ConstI32(1)));
                 var lblScanLt = fn.DefineLabel();
                 EmitBranchIfNotLineTerminator(fn, prevC, lblScanLt);
                 fn.StoreLocal(locCand, sp);
-                fn.StoreLocal(locFailAdv, fn.Add(sp, fn.ConstI32(1)));
                 fn.Jump(lblGot);
 
                 fn.MarkLabel(lblScanLt);
@@ -1629,7 +1657,6 @@ public static class MicroJitCompiler
                 var nextPos = fn.Add(cur, fn.ConstI32(1));
                 fn.BranchIfTrue(fn.GtS(fn.Add(nextPos, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, nextPos);
-                fn.StoreLocal(locFailAdv, fn.Add(nextPos, fn.ConstI32(1)));
                 fn.Jump(lblGot);
 
                 fn.MarkLabel(lblNext);
@@ -1647,7 +1674,6 @@ public static class MicroJitCompiler
                 fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
                 fn.BranchIfTrue(fn.GtS(fn.Add(found, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, found);
-                fn.StoreLocal(locFailAdv, fn.Add(found, fn.ConstI32(1)));
                 break;
             }
 
@@ -1664,7 +1690,6 @@ public static class MicroJitCompiler
                 var cand = anchorOff == 0 ? found : fn.Sub(found, fn.ConstI32(anchorOff));
                 fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, cand);
-                fn.StoreLocal(locFailAdv, fn.Add(cand, fn.ConstI32(1)));
                 break;
             }
 
@@ -1678,7 +1703,6 @@ public static class MicroJitCompiler
                 var cand = fn.Sub(found, fn.ConstI32(dist));
                 fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, cand);
-                fn.StoreLocal(locFailAdv, fn.Add(cand, fn.ConstI32(1)));
                 break;
             }
 
@@ -1692,7 +1716,6 @@ public static class MicroJitCompiler
                 var cand = fn.Sub(found, fn.ConstI32(dist));
                 fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, cand);
-                fn.StoreLocal(locFailAdv, fn.Add(cand, fn.ConstI32(1)));
                 break;
             }
 
@@ -1701,20 +1724,28 @@ public static class MicroJitCompiler
                 string lit = pre.Literal!;
                 int litLen = lit.Length;
                 var sp = fn.LoadLocal(locSearchPos);
-                var scanFrom = fn.DeclareLocalI32();
-                fn.IfElse(
-                    fn.GeS(sp, fn.ConstI32(litLen)),
-                    () => fn.StoreLocal(scanFrom, fn.Sub(sp, fn.ConstI32(litLen))),
-                    () => fn.StoreLocal(scanFrom, fn.ConstI32(0)));
+                var initialScan = fn.Select(fn.GeS(sp, fn.ConstI32(litLen)), fn.Sub(sp, fn.ConstI32(litLen)), fn.ConstI32(0));
 
-                var lblFindLb = fn.DefineLabel();
-                fn.MarkLabel(lblFindLb);
-                var found = fn.FindCharU16(bufText, fn.LoadLocal(scanFrom), fn.ConstI32(lit[0]));
-                fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
-                var cand = fn.Add(found, fn.ConstI32(litLen));
-                fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
-                if (litLen > 1)
+                if (litLen == 1)
                 {
+                    var found = fn.FindCharU16(bufText, initialScan, fn.ConstI32(lit[0]));
+                    fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
+                    var cand = fn.Add(found, fn.ConstI32(1));
+                    fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
+                    fn.StoreLocal(locCand, cand);
+                }
+                else
+                {
+                    var scanFrom = fn.DeclareLocalI32();
+                    fn.StoreLocal(scanFrom, initialScan);
+
+                    var lblFindLb = fn.DefineLabel();
+                    fn.MarkLabel(lblFindLb);
+                    var found = fn.FindCharU16(bufText, fn.LoadLocal(scanFrom), fn.ConstI32(lit[0]));
+                    fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
+                    var cand = fn.Add(found, fn.ConstI32(litLen));
+                    fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
+
                     var lblOk = fn.DefineLabel();
                     var lblMismatch = fn.DefineLabel();
                     if (litLen <= 8)
@@ -1732,9 +1763,8 @@ public static class MicroJitCompiler
                     fn.StoreLocal(scanFrom, fn.Add(found, fn.ConstI32(1)));
                     fn.Jump(lblFindLb);
                     fn.MarkLabel(lblOk);
+                    fn.StoreLocal(locCand, cand);
                 }
-                fn.StoreLocal(locCand, cand);
-                fn.StoreLocal(locFailAdv, fn.Add(cand, fn.ConstI32(1)));
                 break;
             }
 
@@ -1748,7 +1778,6 @@ public static class MicroJitCompiler
                     fn.If(fn.Eq(sp, fn.ConstI32(0)), () =>
                     {
                         fn.StoreLocal(locCand, fn.ConstI32(0));
-                        fn.StoreLocal(locFailAdv, fn.ConstI32(1));
                         fn.Jump(lblGot);
                     });
                 }
@@ -1756,7 +1785,6 @@ public static class MicroJitCompiler
                 fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
                 fn.BranchIfTrue(fn.GtS(fn.Add(found, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, found);
-                fn.StoreLocal(locFailAdv, fn.Add(found, fn.ConstI32(1)));
                 fn.MarkLabel(lblGot);
                 break;
             }
@@ -1769,7 +1797,7 @@ public static class MicroJitCompiler
                 var tblId = prefixLoopTableId!.Value;
 
                 var locInnerScan = fn.DeclareLocalI32();
-                fn.StoreLocal(locInnerScan, fn.Add(fn.LoadLocal(locSearchPos), fn.ConstI32(pMin)));
+                fn.StoreLocal(locInnerScan, pMin == 0 ? fn.LoadLocal(locSearchPos) : fn.Add(fn.LoadLocal(locSearchPos), fn.ConstI32(pMin)));
 
                 var lblFindInner = fn.DefineLabel();
                 fn.MarkLabel(lblFindInner);
@@ -1805,35 +1833,28 @@ public static class MicroJitCompiler
                     fn.If(fn.LtS(afterLit, textLen), () =>
                     {
                         var ac = fn.BufLoadU16(bufText, fn.Shl(afterLit, fn.ConstI32(1)));
-                        var lblIsWord = fn.DefineLabel();
-                        var lblNotWord = fn.DefineLabel();
-                        fn.BranchIfTrue(fn.LtU(fn.Sub(fn.Or(ac, fn.ConstI32(32)), fn.ConstI32('a')), fn.ConstI32(26)), lblIsWord);
-                        fn.BranchIfTrue(fn.LtU(fn.Sub(ac, fn.ConstI32('0')), fn.ConstI32(10)), lblIsWord);
-                        fn.BranchIfTrue(fn.Eq(ac, fn.ConstI32('_')), lblIsWord);
-                        fn.Jump(lblNotWord);
-                        fn.MarkLabel(lblIsWord);
-                        fn.StoreLocal(locInnerScan, fn.Add(hit, fn.ConstI32(1)));
-                        fn.Jump(lblFindInner);
-                        fn.MarkLabel(lblNotWord);
+                        fn.If(EmitIsAsciiWord(fn, ac), () =>
+                        {
+                            fn.StoreLocal(locInnerScan, fn.Add(hit, fn.ConstI32(1)));
+                            fn.Jump(lblFindInner);
+                        });
                     });
                 }
 
                 // Walk backward over prefix class up to searchPos and pMax
                 var locBack = fn.DeclareLocalI32();
                 fn.StoreLocal(locBack, hit);
-                var locMinBackPos = fn.DeclareLocalI32();
-                var sp = fn.LoadLocal(locSearchPos);
+                LocalI32 locMinBackPos;
                 if (pMax < int.MaxValue)
                 {
+                    locMinBackPos = fn.DeclareLocalI32();
+                    var sp = fn.LoadLocal(locSearchPos);
                     var maxStart = fn.Sub(hit, fn.ConstI32(pMax));
-                    fn.IfElse(
-                        fn.GtS(maxStart, sp),
-                        () => fn.StoreLocal(locMinBackPos, maxStart),
-                        () => fn.StoreLocal(locMinBackPos, sp));
+                    fn.StoreLocal(locMinBackPos, fn.Select(fn.GtS(maxStart, sp), maxStart, sp));
                 }
                 else
                 {
-                    fn.StoreLocal(locMinBackPos, sp);
+                    locMinBackPos = locSearchPos;
                 }
 
                 var lblWalkBack = fn.DefineLabel();
@@ -1858,10 +1879,8 @@ public static class MicroJitCompiler
                 var finalCand = fn.LoadLocal(locBack);
                 fn.BranchIfTrue(fn.GtS(fn.Add(finalCand, fn.ConstI32(minLen)), textLen), lblDone);
                 fn.StoreLocal(locCand, finalCand);
-                if (pre.SkipPastInnerLiteralOnFail)
-                    fn.StoreLocal(locFailAdv, fn.Add(hit, fn.ConstI32(lit.Length)));
-                else
-                    fn.StoreLocal(locFailAdv, fn.Add(finalCand, fn.ConstI32(1)));
+                if (locFailAdv.HasValue)
+                    fn.StoreLocal(locFailAdv.Value, fn.Add(hit, fn.ConstI32(lit.Length)));
                 break;
             }
 
@@ -1872,7 +1891,7 @@ public static class MicroJitCompiler
                 int maxBack = pre.MaxBack;
                 var sp = fn.LoadLocal(locSearchPos);
                 var locInnerScan = fn.DeclareLocalI32();
-                fn.StoreLocal(locInnerScan, fn.Add(sp, fn.ConstI32(minBack)));
+                fn.StoreLocal(locInnerScan, minBack == 0 ? sp : fn.Add(sp, fn.ConstI32(minBack)));
 
                 var lblFindBounded = fn.DefineLabel();
                 fn.MarkLabel(lblFindBounded);
@@ -1902,13 +1921,9 @@ public static class MicroJitCompiler
                 }
 
                 var cand = fn.Sub(hit, fn.ConstI32(maxBack));
-                fn.IfElse(
-                    fn.GtS(cand, sp),
-                    () => fn.StoreLocal(locCand, cand),
-                    () => fn.StoreLocal(locCand, sp));
-                var cFinal = fn.LoadLocal(locCand);
+                var cFinal = fn.Select(fn.GtS(cand, sp), cand, sp);
+                fn.StoreLocal(locCand, cFinal);
                 fn.BranchIfTrue(fn.GtS(fn.Add(cFinal, fn.ConstI32(minLen)), textLen), lblDone);
-                fn.StoreLocal(locFailAdv, fn.Add(cFinal, fn.ConstI32(1)));
                 break;
             }
         }
@@ -2226,17 +2241,12 @@ public static class MicroJitCompiler
         fn.MarkLabel(lblIsLt);
     }
 
-    private static void EmitSetAsciiWordFlag(IrFunctionBuilder fn, ValI32 ch, LocalI32 dstFlag)
+    private static ValI32 EmitIsAsciiWord(IrFunctionBuilder fn, ValI32 ch)
     {
-        var lblIsWord = fn.DefineLabel();
-        var lblDone = fn.DefineLabel();
-        fn.BranchIfTrue(fn.LtU(fn.Sub(fn.Or(ch, fn.ConstI32(32)), fn.ConstI32('a')), fn.ConstI32(26)), lblIsWord);
-        fn.BranchIfTrue(fn.LtU(fn.Sub(ch, fn.ConstI32('0')), fn.ConstI32(10)), lblIsWord);
-        fn.BranchIfTrue(fn.Eq(ch, fn.ConstI32('_')), lblIsWord);
-        fn.Jump(lblDone);
-        fn.MarkLabel(lblIsWord);
-        fn.StoreLocal(dstFlag, fn.ConstI32(1));
-        fn.MarkLabel(lblDone);
+        var isAlpha = fn.LtU(fn.Sub(fn.Or(ch, fn.ConstI32(32)), fn.ConstI32('a')), fn.ConstI32(26));
+        var isDigit = fn.LtU(fn.Sub(ch, fn.ConstI32('0')), fn.ConstI32(10));
+        var isUnder = fn.Eq(ch, fn.ConstI32('_'));
+        return fn.Or(fn.Or(isAlpha, isDigit), isUnder);
     }
 
     private static void EmitCharClassBranchIfNoMatch(
@@ -2270,7 +2280,7 @@ public static class MicroJitCompiler
 
         if (cc.FastKind == SimdScanners.CharClassFastKind.NegatedSingleRange)
         {
-            fn.BranchIfTrue(fn.LtU(fn.Sub(ch, fn.ConstI32(cc.C0)), fn.ConstI32(cc.C1 - cc.C0 + 1)), failLbl);
+            fn.BranchIfTrue(fn.LeU(fn.Sub(ch, fn.ConstI32(cc.C0)), fn.ConstI32(cc.C1 - cc.C0)), failLbl);
             return;
         }
 
@@ -2300,7 +2310,7 @@ public static class MicroJitCompiler
                 if (start == r.End)
                     fn.BranchIfTrue(fn.Eq(ch, fn.ConstI32(start)), failLbl);
                 else
-                    fn.BranchIfTrue(fn.LtU(fn.Sub(ch, fn.ConstI32(start)), fn.ConstI32(r.End - start + 1)), failLbl);
+                    fn.BranchIfTrue(fn.LeU(fn.Sub(ch, fn.ConstI32(start)), fn.ConstI32(r.End - start)), failLbl);
             }
         }
         else
@@ -2314,7 +2324,7 @@ public static class MicroJitCompiler
                 if (start == end)
                     fn.BranchIfTrue(fn.Eq(ch, fn.ConstI32(start)), lblOk);
                 else
-                    fn.BranchIfTrue(fn.LtU(fn.Sub(ch, fn.ConstI32(start)), fn.ConstI32(end - start + 1)), lblOk);
+                    fn.BranchIfTrue(fn.LeU(fn.Sub(ch, fn.ConstI32(start)), fn.ConstI32(end - start)), lblOk);
             }
             fn.Jump(failLbl);
         }
@@ -2332,7 +2342,9 @@ public static class MicroJitCompiler
         int max,
         IrLabel failLbl,
         Func<SimdScanners.CompiledCharClass, int, DataId> getCcBitmap,
-        Func<SimdScanners.CompiledCharClass, int, DataId> getCcTable)
+        Func<SimdScanners.CompiledCharClass, int, DataId> getCcTable,
+        ref LocalI32? sharedSkipStart,
+        ref LocalI32? sharedSkipLimit)
     {
         if (min == max && min is > 0 and <= 8 && cc.FastKind == SimdScanners.CharClassFastKind.SingleRange)
         {
@@ -2351,8 +2363,6 @@ public static class MicroJitCompiler
         }
 
         var startP = fn.LoadLocal(locPos);
-        var locStart = fn.DeclareLocalI32();
-        fn.StoreLocal(locStart, startP);
 
         if (min > 0)
             fn.BranchIfTrue(fn.GtS(fn.Add(startP, fn.ConstI32(min)), textLen), failLbl);
@@ -2361,6 +2371,14 @@ public static class MicroJitCompiler
         {
             fn.StoreLocal(locPos, textLen);
             return;
+        }
+
+        LocalI32 locStart = default;
+        if (min > 0)
+        {
+            sharedSkipStart ??= fn.DeclareLocalI32();
+            locStart = sharedSkipStart.Value;
+            fn.StoreLocal(locStart, startP);
         }
 
         if (max == int.MaxValue && cc.FastKind == SimdScanners.CharClassFastKind.SingleRange)
@@ -2382,7 +2400,7 @@ public static class MicroJitCompiler
             return;
         }
 
-        // For unbounded negated BMP classes (e.g. [^\s]* or [^>]*), accelerate ASCII runs via AVX2 SkipCharBitmapU16
+        // For unbounded negated BMP classes (e.g. [^\s]* or [^>]*), accelerate ASCII runs via SIMD SkipCharBitmapU16
         // and only step scalar for non-ASCII characters!
         if (max == int.MaxValue && !cc.IsAsciiOnly && cc.FastKind != SimdScanners.CharClassFastKind.SingleChar)
         {
@@ -2407,25 +2425,20 @@ public static class MicroJitCompiler
         }
 
         // General bounded loop
-        var locLimit = fn.DeclareLocalI32();
+        LocalI32? locLimit = null;
         if (max < int.MaxValue)
         {
+            sharedSkipLimit ??= fn.DeclareLocalI32();
+            locLimit = sharedSkipLimit.Value;
             var maxEnd = fn.Add(startP, fn.ConstI32(max));
-            fn.IfElse(
-                fn.LtS(maxEnd, textLen),
-                () => fn.StoreLocal(locLimit, maxEnd),
-                () => fn.StoreLocal(locLimit, textLen));
-        }
-        else
-        {
-            fn.StoreLocal(locLimit, textLen);
+            fn.StoreLocal(locLimit.Value, fn.Select(fn.LtS(maxEnd, textLen), maxEnd, textLen));
         }
 
         var lblLoop = fn.DefineLabel();
         var lblDone = fn.DefineLabel();
         fn.MarkLabel(lblLoop);
         var cur = fn.LoadLocal(locPos);
-        fn.BranchIfTrue(fn.GeS(cur, fn.LoadLocal(locLimit)), lblDone);
+        fn.BranchIfTrue(fn.GeS(cur, locLimit.HasValue ? fn.LoadLocal(locLimit.Value) : textLen), lblDone);
         var ch = fn.BufLoadU16(bufText, fn.Shl(cur, fn.ConstI32(1)));
         EmitCharClassBranchIfNoMatch(fn, cc, ccIdx, ch, lblDone, getCcTable);
         fn.StoreLocal(locPos, fn.Add(cur, fn.ConstI32(1)));
