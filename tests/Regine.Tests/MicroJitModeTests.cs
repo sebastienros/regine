@@ -410,4 +410,82 @@ public class MicroJitModeTests
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 #endif
     }
+
+    [Fact]
+    public void BranchlessSelectHoistingAndBoundaryEdgeCasesMatchInterpreter()
+    {
+        (string Pattern, string Flags, string Input)[] cases =
+        [
+            // StartAnchor: match, fail, sticky, empty match + global count
+            (@"^foo\d+", "g", "foo123 bar foo456"),
+            (@"^foo\d+", "g", "bar foo123"),
+            (@"^foo\d+", "y", "foo123"),
+            (@"^foo\d+", "y", "xfoo123"),
+            (@"^", "g", ""),
+            (@"^", "g", "abc"),
+            (@"^$", "g", ""),
+            (@"^$", "g", "a"),
+
+            // LookbehindLiteral (1-char and multi-char, startIndex near 0 and mid-string)
+            (@"(?<=\$)\d+(?:\.\d{2})?", "g", "$10 x $25.50 y $"),
+            (@"(?<=USD )\d+(?:\.\d{2})?", "g", "USD 100, EUR 50, USD 42.99"),
+            (@"(?<=USD )\d+", "g", "US 100"),
+
+            // BoundedInnerLiteral (Select max(hit - maxBack, sp)) & InnerLiteralWithPrefixClass with bounded pMax
+            (@"[a-q][^u-z]{3,6}x", "g", "aaabbbx zzz cccdddeeefffx"),
+            (@"[a-z]{1,4}@example\.com", "g", "a@example.com toolongname@example.com bob@example.com"),
+            (@"\b[a-z]{1,5}ing\b", "g", "running sing ring bringing walking"),
+
+            // GreedyLoopUntilChar / LazyLoopUntilChar (Select min(maxEnd, textLen - 1), shared loop temps)
+            (@"[^\n]*:(\d+)", "g", "a:1\nb:22\nno_colon\nc:333"),
+            (@"[a-z]{1,4}x", "g", "abx aaaaax x"),
+            (@"[a-z]*?x", "g", "abxcdx"),
+
+            // NegatedSingleRange (LeU) and non-ASCII negated classes
+            (@"[^0-9]+", "g", "abc123def456_é"),
+            (@"[^a-z]+", "g", "123abc456XYZ789"),
+            (@"[^\u0100-\u01FF]+", "g", "abc\u0150def\u0200ghi"),
+
+            // Branchless ASCII word boundary (\b / \B) across letters, digits, '_', punctuation, non-ASCII
+            (@"\b[a-zA-Z0-9_]+\b", "g", "foo bar_1 42 _x é_1 a-b"),
+            (@"\B\d+\B", "g", "a12b 34 c56 78d _90_"),
+
+            // Capturing + backtracking + loop registers (dynamicCapRegion vs constant btBase/loopBase)
+            (@"(?:(a|aa){2,4})b", "g", "aab aaab aaaab b"),
+            (@"(?:a|ab){2,3}c", "g", "ababc aac abababc"),
+            (@"(\w+)-\1-\w+", "g", "aa-aa-bb cc-dd-ee x-x-y"),
+            (@"(\d{2})-", "g", ""), // Empty input / insufficient minLen under ModeCountMatches & MatchOnce
+        ];
+
+        foreach (var (pattern, flags, input) in cases)
+        {
+            var reInterp = new RegExp(pattern, flags, RegExpOptions.Interpreted with { UseCache = false });
+            var reMj = new RegExp(pattern, flags, RegExpOptions.MicroJit with { UseCache = false });
+
+            Assert.Equal(reInterp.IsMatch(input), reMj.IsMatch(input));
+            Assert.Equal(reInterp.Count(input), reMj.Count(input));
+
+            var allInterp = reInterp.MatchAll(input);
+            var allMj = reMj.MatchAll(input);
+            Assert.Equal(allInterp.Count, allMj.Count);
+            for (int m = 0; m < allInterp.Count; m++)
+            {
+                Assert.Equal(allInterp[m].Index, allMj[m].Index);
+                Assert.Equal(allInterp[m].Value, allMj[m].Value);
+                Assert.Equal(allInterp[m].GroupCount, allMj[m].GroupCount);
+                for (int g = 0; g < allInterp[m].GroupCount; g++)
+                    Assert.Equal(allInterp[m].GetGroupValue(g), allMj[m].GetGroupValue(g));
+            }
+
+            // Also test mid-string startIndex (including startIndex == input.Length)
+            if (input.Length > 0)
+            {
+                int mid = input.Length / 2;
+                Assert.Equal(reInterp.TryMatch(input.AsSpan(), out var mi, mid), reMj.TryMatch(input.AsSpan(), out var mm, mid));
+                Assert.Equal(mi, mm);
+                Assert.Equal(reInterp.Count(input.AsSpan(), mid), reMj.Count(input.AsSpan(), mid));
+            }
+            Assert.Equal(reInterp.Count(input.AsSpan(), input.Length), reMj.Count(input.AsSpan(), input.Length));
+        }
+    }
 }
