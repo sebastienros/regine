@@ -33,6 +33,8 @@ internal sealed class CompiledRegExpCore
 #if !NETSTANDARD2_0
     private static readonly ExecutionOptions s_microJitInfiniteFuel = new() { Fuel = long.MaxValue / 2, MaxRecursionDepth = 64 };
     private static readonly ExecutionOptions s_microJitTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64 };
+    private static readonly ExecutionOptions s_microJitFastInfiniteFuel = new() { Fuel = long.MaxValue / 2, MaxRecursionDepth = 64, SuppressGcTransition = true };
+    private static readonly ExecutionOptions s_microJitFastTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64, SuppressGcTransition = true };
 #endif
 
     public readonly string Source;
@@ -379,6 +381,17 @@ internal sealed class CompiledRegExpCore
     }
 
 #if !NETSTANDARD2_0
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ExecutionOptions GetMicroJitExecutionOptions(CompiledMicroJitArtifact mj, int textLength, long deadlineTicks)
+    {
+        // Suppress GC transition only for helper-free bounded single-match invocations (<= 64K chars = 128 KB,
+        // matching MicroJit's acyclic scan cap, and either non-backtracking or strictly bounded BacktrackBudget).
+        bool suppressGc = textLength <= 65_536 && (!mj.NeedsBacktrack || (BacktrackBudget > 0 && BacktrackBudget <= 8_192));
+        if (deadlineTicks == 0)
+            return suppressGc ? s_microJitFastInfiniteFuel : s_microJitInfiniteFuel;
+        return suppressGc ? s_microJitFastTimeoutChunkFuel : s_microJitTimeoutChunkFuel;
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private MatchStatus RunMicroJitMatch(
@@ -395,7 +408,7 @@ internal sealed class CompiledRegExpCore
 
         int mode = sticky ? CompiledMicroJitArtifact.ModeMatchSticky : CompiledMicroJitArtifact.ModeMatchOnce;
         bool needCaps = writeCaps && mj.CaptureCount > 0;
-        var execOpts = deadlineTicks == 0 ? s_microJitInfiniteFuel : s_microJitTimeoutChunkFuel;
+        var execOpts = GetMicroJitExecutionOptions(mj, text.Length, deadlineTicks);
 
         try
         {
@@ -617,7 +630,7 @@ internal sealed class CompiledRegExpCore
         long deadlineTicks,
         TimeSpan matchTimeout)
     {
-        var execOpts = deadlineTicks == 0 ? s_microJitInfiniteFuel : s_microJitTimeoutChunkFuel;
+        var execOpts = GetMicroJitExecutionOptions(mj, input.Length, deadlineTicks);
         bool needScratch = mj.NeedsScratchBufferForCount;
         Span<int> scratch = needScratch ? stackalloc int[256] : default;
         Span<char> scratchChars = needScratch ? MemoryMarshal.Cast<int, char>(scratch) : default;
@@ -686,7 +699,7 @@ internal sealed class CompiledRegExpCore
             if (count > 0 && deadlineTicks != 0 && (count & 63) == 0 && CheckDeadline(ref deadlineTicks))
                 ThrowTimeout(matchTimeout);
 
-            if (!Execute(input, pos, sticky: false, regs, deadlineTicks, matchTimeout))
+            if (!Execute(input, pos, sticky: false, regs, deadlineTicks, matchTimeout, writeCaps: false))
                 break;
 
             int s = regs[0];
@@ -725,7 +738,8 @@ internal sealed class CompiledRegExpCore
         bool sticky,
         Span<int> captureRegisters,
         long deadlineTicks = 0,
-        TimeSpan matchTimeout = default)
+        TimeSpan matchTimeout = default,
+        bool writeCaps = true)
     {
         // ECMA-262 / V8 (tc39/ecma262#128, #2511): In Unicode mode (/u or /v), if startIndex points
         // to the trailing low surrogate of a surrogate pair, snap back to the start of that code point.
@@ -786,7 +800,7 @@ internal sealed class CompiledRegExpCore
         var mj = _microJitArtifact;
         if (mj is not null)
         {
-            var mjStatus = RunMicroJitMatch(mj, text, startIndex, sticky, captureRegisters, writeCaps: true, deadlineTicks);
+            var mjStatus = RunMicroJitMatch(mj, text, startIndex, sticky, captureRegisters, writeCaps, deadlineTicks);
             if (mjStatus == MatchStatus.Matched) return true;
             if (mjStatus == MatchStatus.NoMatch) return false;
             if (mjStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
@@ -847,15 +861,6 @@ internal sealed class CompiledRegExpCore
         var mj = _microJitArtifact;
         if (mj is not null)
         {
-            // Short-string guardrail under AutoTierUp: deterministic Tier-0 Bytecode VM avoids the ~50ns
-            // managed->native transition on tiny inputs (< 64 chars) until hot patterns promote to Tier-2 IL.
-            if (Mode == RegExpExecutionMode.AutoTierUp && text.Length < 64 && Bytecode is { IsDeterministic: true })
-            {
-                var shortStatus = BytecodeInterpreter.IsMatchDeterministic(Bytecode, text, startIndex, sticky, deadlineTicks);
-                if (shortStatus == MatchStatus.TimedOut) ThrowTimeout(matchTimeout);
-                return shortStatus == MatchStatus.Matched;
-            }
-
             var mjStatus = RunMicroJitMatch(mj, text, startIndex, sticky, default, writeCaps: false, deadlineTicks);
             if (mjStatus == MatchStatus.Matched) return true;
             if (mjStatus == MatchStatus.NoMatch) return false;
@@ -942,7 +947,7 @@ internal sealed class CompiledRegExpCore
         {
             if (deadlineTicks != 0 && count > 0 && (count & 255) == 0 && CheckDeadline(ref deadlineTicks))
                 ThrowTimeout(matchTimeout);
-            if (!Execute(text, pos, sticky: false, regs, deadlineTicks, matchTimeout))
+            if (!Execute(text, pos, sticky: false, regs, deadlineTicks, matchTimeout, writeCaps: false))
                 break;
             count++;
             int s = regs[0];
@@ -1204,7 +1209,7 @@ public sealed class RegExp
         }
         int regLen = (_core.CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout))
+        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout, writeCaps: false))
         {
             match = new RegExpMatchSpan(regs[0], regs[1] - regs[0]);
             return true;
@@ -1275,7 +1280,7 @@ public sealed class RegExp
             if (count > 0 && deadline != 0 && (count & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadline))
                 _core.ThrowTimeout(_matchTimeout);
 
-            if (!_core.Execute(input, pos, sticky: false, regs, deadline, _matchTimeout))
+            if (!_core.Execute(input, pos, sticky: false, regs, deadline, _matchTimeout, writeCaps: false))
                 break;
 
             int s = regs[0];
@@ -1331,7 +1336,7 @@ public sealed class RegExp
 
         int regLen = (_core.CaptureCount + 1) * 2;
         Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout))
+        if (_core.Execute(input, startIndex, _sticky, regs, _deferredDeadlineTicks, _matchTimeout, writeCaps: false))
         {
             LastIndex = regs[1];
             return true;
@@ -1491,6 +1496,7 @@ public sealed class RegExp
 
         bool global = Global;
         bool hasDollar = replacement.IndexOf('$') >= 0;
+        bool needCaps = hasDollar && _core.CaptureCount > 0 && ReplacementNeedsCaptures(replacement);
         int pos = 0;
         int lastCopy = 0;
         int len = input.Length;
@@ -1501,11 +1507,28 @@ public sealed class RegExp
         StringBuilder? sb = null;
         long deadlineTicks = _deferredDeadlineTicks;
         int matchCount = 0;
+
+#if !NETSTANDARD2_0
+        if (global && !Sticky && _specialized is null && !_core.PreferLinear && !_core.IsTier1Compiled)
+        {
+            if (_core.Mode == RegExpExecutionMode.AutoTierUp)
+                _core.TickAutoTierUp();
+
+            if (!_core.PreferLinear && !_core.IsTier1Compiled && _core.ActiveMicroJit is { } mj
+                && TryReplaceGlobalMicroJit(mj, input, replacement, hasDollar, needCaps, unicodeMode, regs, ref pos, ref lastCopy, ref matchCount, ref sb, ref deadlineTicks))
+            {
+                if (sb is null) return input;
+                sb.Append(input, lastCopy, len - lastCopy);
+                return sb.ToString();
+            }
+        }
+#endif
+
         while (pos <= len)
         {
             if (deadlineTicks != 0 && matchCount > 0 && (matchCount & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
                 _core.ThrowTimeout(_matchTimeout);
-            if (!_core.Execute(input.AsSpan(), pos, Sticky, regs, deadlineTicks, _matchTimeout))
+            if (!_core.Execute(input.AsSpan(), pos, Sticky, regs, deadlineTicks, _matchTimeout, writeCaps: needCaps))
                 break;
             matchCount++;
             sb ??= new StringBuilder(input.Length);
@@ -1531,6 +1554,128 @@ public sealed class RegExp
         sb.Append(input, lastCopy, len - lastCopy);
         return sb.ToString();
     }
+
+    private static bool ReplacementNeedsCaptures(string replacement)
+    {
+        int rLen = replacement.Length;
+        for (int i = 0; i < rLen - 1; i++)
+        {
+            if (replacement[i] != '$')
+                continue;
+            char next = replacement[i + 1];
+            if (next == '$')
+            {
+                i++;
+                continue;
+            }
+            if (next == '<' || (next is >= '0' and <= '9'))
+                return true;
+        }
+        return false;
+    }
+
+#if !NETSTANDARD2_0
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryReplaceGlobalMicroJit(
+        CompiledMicroJitArtifact mj,
+        string input,
+        string replacement,
+        bool hasDollar,
+        bool needCaps,
+        bool unicodeMode,
+        Span<int> regs,
+        ref int pos,
+        ref int lastCopy,
+        ref int matchCount,
+        ref StringBuilder? sb,
+        ref long deadlineTicks)
+    {
+        bool noScratch = !mj.NeedsScratchBufferForMatch(needCaps);
+        bool directCaps = !noScratch && needCaps && !mj.NeedsBacktrack && mj.LoopRegCount == 0;
+        int capRegInts = 0;
+        if (!noScratch && !directCaps)
+        {
+            capRegInts = (needCaps || mj.NeedsCapsForExecution) && mj.CaptureCount > 0
+                ? (mj.CaptureCount + 1) * 2
+                : 0;
+            if (capRegInts + mj.LoopRegCount + 96 > 256)
+                return false;
+        }
+
+        ReadOnlySpan<char> inputSpan = input.AsSpan();
+        int len = inputSpan.Length;
+        var execOpts = _core.GetMicroJitExecutionOptions(mj, len, deadlineTicks);
+        Span<int> scratch = (!noScratch && !directCaps) ? stackalloc int[256] : default;
+        Span<char> writeChars = directCaps
+            ? MemoryMarshal.Cast<int, char>(regs)
+            : (!noScratch ? MemoryMarshal.Cast<int, char>(scratch) : default);
+        int writeCapsFlag = needCaps ? 1 : 0;
+
+        try
+        {
+            using var session = mj.ExecFn.CreateSession(execOpts);
+            while (pos <= len)
+            {
+                if (deadlineTicks != 0 && matchCount > 0 && (matchCount & 63) == 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
+                    _core.ThrowTimeout(_matchTimeout);
+
+                if (pos > 0 && pos < len && unicodeMode
+                    && char.IsLowSurrogate(inputSpan[pos]) && char.IsHighSurrogate(inputSpan[pos - 1]))
+                {
+                    pos--;
+                }
+
+                long res = noScratch
+                    ? session.InvokeWithReadOnlyChars(inputSpan, pos, CompiledMicroJitArtifact.ModeMatchOnce, _core.BacktrackBudget, 0)
+                    : session.InvokeWithCharsReadAndWrite(inputSpan, writeChars, pos, CompiledMicroJitArtifact.ModeMatchOnce, _core.BacktrackBudget, writeCapsFlag);
+
+                if (res >= 0)
+                {
+                    int s = (int)((ulong)res >> 32);
+                    int e = (int)(uint)res;
+                    matchCount++;
+                    sb ??= new StringBuilder(input.Length);
+                    sb.Append(input, lastCopy, s - lastCopy);
+
+                    if (!hasDollar)
+                    {
+                        sb.Append(replacement);
+                    }
+                    else
+                    {
+                        regs[0] = s;
+                        regs[1] = e;
+                        if (needCaps && !directCaps)
+                            scratch.Slice(2, capRegInts - 2).CopyTo(regs.Slice(2, capRegInts - 2));
+                        AppendExpandedReplacement(sb, input, replacement, regs);
+                    }
+
+                    lastCopy = e;
+                    pos = e == s ? CompiledRegExpCore.AdvanceStringIndex(inputSpan, e, unicodeMode) : e;
+                    continue;
+                }
+
+                if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                    return true;
+
+                // Stack overflow or backtrack budget exceeded: resume seamlessly in standard Replace loop
+                return false;
+            }
+            return true;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && CompiledRegExpCore.CheckDeadline(ref deadlineTicks))
+                _core.ThrowTimeout(_matchTimeout);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return false;
+    }
+#endif
 
     private void AppendExpandedReplacement(StringBuilder sb, string input, string replacement, ReadOnlySpan<int> regs)
     {
@@ -1712,7 +1857,7 @@ public sealed class RegExp
 
             int regLen = (_core.CaptureCount + 1) * 2;
             Span<int> regs = regLen <= 64 ? stackalloc int[regLen] : new int[regLen];
-            if (_core.Execute(_input, _pos, sticky: false, regs, _deadlineTicks, _matchTimeout))
+            if (_core.Execute(_input, _pos, sticky: false, regs, _deadlineTicks, _matchTimeout, writeCaps: false))
             {
                 int s = regs[0];
                 int e = regs[1];
