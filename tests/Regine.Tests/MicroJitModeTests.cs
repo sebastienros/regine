@@ -345,7 +345,7 @@ public class MicroJitModeTests
         Assert.False(re.IsTier1Compiled);
         Assert.Equal(baseline.LiveModules + 1, JitCompiler.GetMemoryStats().LiveModules);
 
-        // Calls 4..6: Still on Tier-1 MicroJit (exercises both short-string guardrail and long-string MicroJit!)
+        // Calls 4..6: Still on Tier-1 MicroJit (exercises both short and long strings on MicroJit!)
         Assert.True(re.IsMatch("2026-12-19"));
         Assert.True(re.IsMatch(new string('x', 80) + "2026-12-19"));
         Assert.Equal(2, re.Count("2026-12-19 and 2027-01-01"));
@@ -487,5 +487,157 @@ public class MicroJitModeTests
             }
             Assert.Equal(reInterp.Count(input.AsSpan(), input.Length), reMj.Count(input.AsSpan(), input.Length));
         }
+    }
+
+    [Fact]
+    public void MicroJitGlobalReplaceSessionMatchesInterpreterAcrossModesAndFallbacks()
+    {
+        string corpus = BuildCorpus();
+
+        (string Pattern, string Flags, string Input, string Replacement)[] cases =
+        [
+            (@"(\d{4})-(\d{2})-(\d{2})", "g", corpus, "$3/$2/$1"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "g", corpus, "[$&]"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "g", corpus, "$$1"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "g", corpus, "DATE"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "", corpus, "$3/$2/$1"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "g", "no dates here at all", "$1"),
+            (@"(?<k>\w+)=(?<v>\d+)", "g", "a=1, b=22, c=333", "$<v>:$<k>"),
+            (@"(foo)|(bar)", "g", "foo and bar and foo", "[$1|$2]"),
+            (@"<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>(.*?)</\1>", "gs", corpus, "[$1:$2]"),
+            (@"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", "g", corpus, "<redacted>"),
+            (@"a*", "g", "bab", "X"),
+            (@"(\d{4})-(\d{2})-(\d{2})", "y", "2026-12-13 2027-01-01", "$1"),
+        ];
+
+        foreach (var (pattern, flags, input, replacement) in cases)
+        {
+            var reInterp = new RegExp(pattern, flags, RegExpOptions.Interpreted with { UseCache = false });
+            var reMj = new RegExp(pattern, flags, RegExpOptions.MicroJit with { UseCache = false });
+            var reNoIl = new RegExp(pattern, flags, RegExpOptions.NoIl with { UseCache = false });
+
+            for (int i = 0; i < 4; i++)
+                _ = reNoIl.IsMatch(input);
+
+            string expected = reInterp.Replace(input, replacement);
+            string actualMj = reMj.Replace(input, replacement);
+            string actualNoIl = reNoIl.Replace(input, replacement);
+
+            Assert.Equal(expected, actualMj);
+            Assert.Equal(expected, actualNoIl);
+
+            if (ReferenceEquals(expected, input))
+            {
+                Assert.Same(input, actualMj);
+                Assert.Same(input, actualNoIl);
+            }
+        }
+
+        // Global Replace ReDoS fallback: first match succeeds in MicroJit session, second triggers linear fallback!
+        var reRedos = new RegExp("(a+)+b", "g", RegExpOptions.MicroJit with { UseCache = false });
+        string redosInput = "ab " + new string('a', 35) + "c ab";
+        var sw = Stopwatch.StartNew();
+        string redosActual = reRedos.Replace(redosInput, "OK");
+        sw.Stop();
+        Assert.Equal("OK " + new string('a', 35) + "c OK", redosActual);
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"MicroJit Replace ReDoS fallback took too long: {sw.ElapsedMilliseconds}ms");
+
+        // Global Replace timeout enforcement when BacktrackBudget = 0 (no GC transition suppression)
+        var reTimeout = new RegExp(@"^(a+)+\1b$", "g", RegExpOptions.MicroJit with
+        {
+            UseCache = false,
+            BacktrackBudget = 0,
+            MatchTimeout = TimeSpan.FromMilliseconds(25),
+        });
+        Assert.Throws<RegExpMatchTimeoutException>(() => reTimeout.Replace(new string('a', 28) + "c", "X"));
+    }
+
+    [Fact]
+    public void MicroJitEnumerateMatchesAndStatefulTestMatchInterpreterWithZeroAllocations()
+    {
+        string corpus = BuildCorpus();
+
+        (string Pattern, string Flags)[] cases =
+        [
+            (@"(\d{4})-(\d{2})-(\d{2})", "g"),
+            (@"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", "g"),
+            (@"info\s+\[([a-z-]+)\]", "gi"),
+            (@"<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>(.*?)</\1>", "gs"),
+        ];
+
+        var mjRegexes = new List<RegExp>();
+        foreach (var (pattern, flags) in cases)
+        {
+            var reInterp = new RegExp(pattern, flags, RegExpOptions.Interpreted with { UseCache = false });
+            var reMj = new RegExp(pattern, flags, RegExpOptions.MicroJit with { UseCache = false });
+#if !NETFRAMEWORK
+            Assert.True(reMj.IsMicroJitCompiled);
+#endif
+            mjRegexes.Add(reMj);
+
+            // 1. EnumerateMatches exact span parity
+            var expected = new List<RegExpMatchSpan>();
+            foreach (var m in reInterp.EnumerateMatches(corpus.AsSpan()))
+                expected.Add(m);
+
+            var actual = new List<RegExpMatchSpan>();
+            foreach (var m in reMj.EnumerateMatches(corpus.AsSpan()))
+                actual.Add(m);
+
+            Assert.Equal(expected, actual);
+
+            // 2. Stateful Test (g) LastIndex progression parity
+            reInterp.LastIndex = 0;
+            reMj.LastIndex = 0;
+            while (true)
+            {
+                bool ei = reInterp.Test(corpus.AsSpan());
+                bool em = reMj.Test(corpus.AsSpan());
+                Assert.Equal(ei, em);
+                Assert.Equal(reInterp.LastIndex, reMj.LastIndex);
+                if (!ei) break;
+            }
+        }
+
+        // Sticky tokenization parity
+        const string tokens = "alpha beta gamma delta epsilon zeta";
+        var sInterp = new RegExp(@"(\w+)\s?", "y", RegExpOptions.Interpreted with { UseCache = false });
+        var sMj = new RegExp(@"(\w+)\s?", "y", RegExpOptions.MicroJit with { UseCache = false });
+        while (true)
+        {
+            bool ei = sInterp.Test(tokens.AsSpan());
+            bool em = sMj.Test(tokens.AsSpan());
+            Assert.Equal(ei, em);
+            Assert.Equal(sInterp.LastIndex, sMj.LastIndex);
+            if (!ei) break;
+        }
+
+#if !NETFRAMEWORK
+        // Warmup + verify zero allocations for EnumerateMatches and stateful Test under MicroJit
+        ReadOnlySpan<char> corpusSpan = corpus.AsSpan();
+        ReadOnlySpan<char> tokenSpan = tokens.AsSpan();
+        foreach (var re in mjRegexes)
+        {
+            foreach (var _ in re.EnumerateMatches(corpusSpan)) { }
+        }
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int checksum = 0;
+        for (int iter = 0; iter < 5; iter++)
+        {
+            for (int i = 0; i < mjRegexes.Count; i++)
+            {
+                foreach (var m in mjRegexes[i].EnumerateMatches(corpusSpan))
+                    checksum += m.Length;
+            }
+
+            sMj.LastIndex = 0;
+            while (sMj.Test(tokenSpan))
+                checksum += sMj.LastIndex;
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(checksum > 0);
+        Assert.Equal(0, allocated);
+#endif
     }
 }

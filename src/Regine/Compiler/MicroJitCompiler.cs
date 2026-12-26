@@ -383,7 +383,6 @@ public static class MicroJitCompiler
         var locCount = fn.DeclareLocalI32();      // Match count (ModeCountMatches)
         LocalI32 locBtTop = default;
         LocalI32? locBtBase = null;
-        LocalI32 locBtLimit = default;
         LocalI32 locBudget = default;
         LocalI32 locBtAux = default;
         LocalI32? locLoopBase = null;
@@ -393,7 +392,6 @@ public static class MicroJitCompiler
             locBtTop = fn.DeclareLocalI32();
             if (dynamicCapRegion)
                 locBtBase = fn.DeclareLocalI32();
-            locBtLimit = fn.DeclareLocalI32();
             locBudget = fn.DeclareLocalI32();
             locBtAux = fn.DeclareLocalI32();
         }
@@ -408,6 +406,9 @@ public static class MicroJitCompiler
         // - Storing entry locals before the first branch lets MicroJit elide prologue zero-initialization.
         var textLen = fn.ShrU(fn.BufLen(bufText), fn.ConstI32(1));
         ValI32? entryScratchLen = alwaysHasScratch ? fn.BufLen(bufScratch) : null;
+        // Derive btMaxTop = BufLen(bufScratch) - BtEntryStrideBytes so MicroJit 0.3.1's BufLen-k
+        // bounds proof elides the upper-bound check in every EmitPushBt CheckBufWindow!
+        ValI32? btMaxTop = needsBacktrack ? fn.Sub(entryScratchLen!.Value, fn.ConstI32(BtEntryStrideBytes)) : null;
         int minLen = program.MinMatchLength;
 
         fn.StoreLocal(locSearchPos, argStart);
@@ -426,7 +427,6 @@ public static class MicroJitCompiler
 
             if (needsBacktrack)
             {
-                fn.StoreLocal(locBtLimit, entryScratchLen!.Value);
                 fn.StoreLocal(locBudget, argBudget);
             }
         }
@@ -472,13 +472,12 @@ public static class MicroJitCompiler
         void EmitPushBt(ValI32 kindOrTarget, ValI32 field1, ValI32 field2)
         {
             var top = fn.LoadLocal(locBtTop);
-            var nextTop = fn.Add(top, fn.ConstI32(BtEntryStrideBytes));
-            fn.BranchIfTrue(fn.GtS(nextTop, fn.LoadLocal(locBtLimit)), lblReturnStackOverflow);
+            fn.BranchIfTrue(fn.GtS(top, btMaxTop!.Value), lblReturnStackOverflow);
             var win = fn.CheckBufWindow(bufScratch, top, BtEntryStrideBytes, writable: true);
             fn.WindowStoreI32(win, 0, kindOrTarget);
             fn.WindowStoreI32(win, 4, field1);
             fn.WindowStoreI32(win, 8, field2);
-            fn.StoreLocal(locBtTop, nextTop);
+            fn.StoreLocal(locBtTop, fn.Add(top, fn.ConstI32(BtEntryStrideBytes)));
         }
 
         void EmitSetCaptureReg(int regIdx, ValI32 newPos)
@@ -632,7 +631,7 @@ public static class MicroJitCompiler
                 {
                     int ch = code[ip];
                     var p = fn.LoadLocal(locPos);
-                    fn.BranchIfTrue(fn.GeS(p, textLen), failLabel);
+                    fn.BranchIfTrue(fn.GeU(p, textLen), failLabel);
                     var c = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                     fn.BranchIfTrue(fn.Ne(c, fn.ConstI32(ch)), failLabel);
                     fn.StoreLocal(locPos, fn.Add(p, fn.ConstI32(1)));
@@ -658,13 +657,13 @@ public static class MicroJitCompiler
                     var p = fn.LoadLocal(locPos);
                     if (lit.Length == 1)
                     {
-                        fn.BranchIfTrue(fn.GeS(p, textLen), failLabel);
+                        fn.BranchIfTrue(fn.GeU(p, textLen), failLabel);
                         var c = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                         fn.BranchIfTrue(fn.Ne(c, fn.ConstI32(lit[0])), failLabel);
                     }
                     else if (lit.Length is > 1 and <= 8)
                     {
-                        fn.BranchIfTrue(fn.GtS(fn.Add(p, fn.ConstI32(lit.Length)), textLen), failLabel);
+                        fn.BranchIfTrue(fn.GtS(p, fn.Sub(textLen, fn.ConstI32(lit.Length))), failLabel);
                         var win = fn.CheckBufWindow(bufText, fn.Shl(p, fn.ConstI32(1)), lit.Length * 2);
                         EmitWindowLiteralCheck(fn, win, 0, lit, failLabel);
                     }
@@ -707,7 +706,7 @@ public static class MicroJitCompiler
                     var p = fn.LoadLocal(locPos);
                     if (ic.Length > 0)
                     {
-                        fn.BranchIfTrue(fn.GtS(fn.Add(p, fn.ConstI32(ic.Length)), textLen), failLabel);
+                        fn.BranchIfTrue(fn.GtS(p, fn.Sub(textLen, fn.ConstI32(ic.Length))), failLabel);
                         var win = fn.CheckBufWindow(bufText, fn.Shl(p, fn.ConstI32(1)), ic.Length * 2);
                         EmitWindowAsciiIcCheck(fn, win, 0, ic, failLabel);
                         fn.StoreLocal(locPos, fn.Add(p, fn.ConstI32(ic.Length)));
@@ -735,7 +734,7 @@ public static class MicroJitCompiler
                     int ccIdx = code[ip];
                     var cc = program.CharClasses[ccIdx];
                     var p = fn.LoadLocal(locPos);
-                    fn.BranchIfTrue(fn.GeS(p, textLen), failLabel);
+                    fn.BranchIfTrue(fn.GeU(p, textLen), failLabel);
                     var c = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                     EmitCharClassBranchIfNoMatch(fn, cc, ccIdx, c, failLabel, GetCcTable);
                     fn.StoreLocal(locPos, fn.Add(p, fn.ConstI32(1)));
@@ -989,7 +988,7 @@ public static class MicroJitCompiler
                         else fn.If(fn.Ne(argWriteCaps, fn.ConstI32(0)), StoreRunCap);
                     }
                     fn.StoreLocal(locPos, skipped);
-                    fn.BranchIfTrue(fn.GeS(skipped, textLen), lblAltDone);
+                    fn.BranchIfTrue(fn.GeU(skipped, textLen), lblAltDone);
 
                     if (!cc0.IsAsciiOnly)
                     {
@@ -1014,7 +1013,7 @@ public static class MicroJitCompiler
 
                     fn.MarkLabel(lblTryEscape);
                     var p2 = fn.LoadLocal(locPos);
-                    fn.BranchIfTrue(fn.GeS(fn.Add(p2, fn.ConstI32(1)), textLen), lblAltDone);
+                    fn.BranchIfTrue(fn.GtS(p2, fn.Sub(textLen, fn.ConstI32(2))), lblAltDone);
                     var escWin = fn.CheckBufWindow(bufText, fn.Shl(p2, fn.ConstI32(1)), 4);
                     var c1 = fn.WindowLoadU16(escWin, 0);
                     EmitCharClassBranchIfNoMatch(fn, b1First, b1FirstIdx, c1, lblAltDone, GetCcTable);
@@ -1063,7 +1062,7 @@ public static class MicroJitCompiler
                 case OpCode.AssertEndOfLine:
                 {
                     var p = fn.LoadLocal(locPos);
-                    fn.If(fn.Ne(p, textLen), () =>
+                    fn.If(fn.LtU(p, textLen), () =>
                     {
                         var curC = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                         EmitBranchIfNotLineTerminator(fn, curC, failLabel);
@@ -1087,7 +1086,7 @@ public static class MicroJitCompiler
                         var pc = fn.BufLoadU16(bufText, fn.Shl(fn.Sub(p, fn.ConstI32(1)), fn.ConstI32(1)));
                         fn.StoreLocal(prevW, EmitIsAsciiWord(fn, pc));
                     });
-                    fn.If(fn.LtS(p, textLen), () =>
+                    fn.If(fn.LtU(p, textLen), () =>
                     {
                         var nc = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                         fn.StoreLocal(nextW, EmitIsAsciiWord(fn, nc));
@@ -1183,13 +1182,13 @@ public static class MicroJitCompiler
                     var p = fn.LoadLocal(locPos);
                     if (isPos)
                     {
-                        fn.BranchIfTrue(fn.GeS(p, textLen), failLabel);
+                        fn.BranchIfTrue(fn.GeU(p, textLen), failLabel);
                         var curC = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                         fn.BranchIfTrue(fn.Ne(curC, fn.ConstI32(ch)), failLabel);
                     }
                     else
                     {
-                        fn.If(fn.LtS(p, textLen), () =>
+                        fn.If(fn.LtU(p, textLen), () =>
                         {
                             var curC = fn.BufLoadU16(bufText, fn.Shl(p, fn.ConstI32(1)));
                             fn.BranchIfTrue(fn.Eq(curC, fn.ConstI32(ch)), failLabel);
@@ -1206,9 +1205,9 @@ public static class MicroJitCompiler
                     var p = fn.LoadLocal(locPos);
                     if (isPos)
                     {
-                        fn.BranchIfTrue(fn.GtS(fn.Add(p, fn.ConstI32(lit.Length)), textLen), failLabel);
                         if (lit.Length > 0)
                         {
+                            fn.BranchIfTrue(fn.GtS(p, fn.Sub(textLen, fn.ConstI32(lit.Length))), failLabel);
                             if (lit.Length <= 8)
                             {
                                 var win = fn.CheckBufWindow(bufText, fn.Shl(p, fn.ConstI32(1)), lit.Length * 2);
@@ -1229,7 +1228,7 @@ public static class MicroJitCompiler
                         }
                         else
                         {
-                            fn.If(fn.LeS(fn.Add(p, fn.ConstI32(lit.Length)), textLen), () =>
+                            fn.If(fn.LeS(p, fn.Sub(textLen, fn.ConstI32(lit.Length))), () =>
                             {
                                 var lblNotEq = fn.DefineLabel();
                                 if (lit.Length <= 8)
@@ -1650,7 +1649,7 @@ public static class MicroJitCompiler
                 var lblLtLoop = fn.DefineLabel();
                 fn.MarkLabel(lblLtLoop);
                 var cur = fn.LoadLocal(locScan);
-                fn.BranchIfTrue(fn.GeS(cur, textLen), lblDone);
+                fn.BranchIfTrue(fn.GeU(cur, textLen), lblDone);
                 var c = fn.BufLoadU16(bufText, fn.Shl(cur, fn.ConstI32(1)));
                 var lblNext = fn.DefineLabel();
                 EmitBranchIfNotLineTerminator(fn, c, lblNext);
@@ -1744,7 +1743,11 @@ public static class MicroJitCompiler
                     var found = fn.FindCharU16(bufText, fn.LoadLocal(scanFrom), fn.ConstI32(lit[0]));
                     fn.BranchIfTrue(fn.LtS(found, fn.ConstI32(0)), lblDone);
                     var cand = fn.Add(found, fn.ConstI32(litLen));
-                    fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
+                    long lbReq = (long)litLen + minLen;
+                    if (lbReq <= 0x3FFF_FFFF)
+                        fn.BranchIfTrue(fn.GtS(found, fn.Sub(textLen, fn.ConstI32((int)lbReq))), lblDone);
+                    else
+                        fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(minLen)), textLen), lblDone);
 
                     var lblOk = fn.DefineLabel();
                     var lblMismatch = fn.DefineLabel();
@@ -1811,7 +1814,7 @@ public static class MicroJitCompiler
                     var lblLitMismatch = fn.DefineLabel();
                     if (lit.Length <= 8)
                     {
-                        fn.BranchIfTrue(fn.GtS(fn.Add(hit, fn.ConstI32(lit.Length)), textLen), lblDone);
+                        fn.BranchIfTrue(fn.GtS(hit, fn.Sub(textLen, fn.ConstI32(lit.Length))), lblDone);
                         var litWin = fn.CheckBufWindow(bufText, fn.Shl(hit, fn.ConstI32(1)), lit.Length * 2);
                         EmitWindowLiteralCheck(fn, litWin, 0, lit, lblLitMismatch);
                         fn.Jump(lblLitMatched);
@@ -1830,7 +1833,7 @@ public static class MicroJitCompiler
                 if (pre.RequireTrailingAsciiNonWord)
                 {
                     var afterLit = fn.Add(hit, fn.ConstI32(lit.Length));
-                    fn.If(fn.LtS(afterLit, textLen), () =>
+                    fn.If(fn.LtU(afterLit, textLen), () =>
                     {
                         var ac = fn.BufLoadU16(bufText, fn.Shl(afterLit, fn.ConstI32(1)));
                         fn.If(EmitIsAsciiWord(fn, ac), () =>
@@ -1904,7 +1907,7 @@ public static class MicroJitCompiler
                     var lblMismatch = fn.DefineLabel();
                     if (lit.Length <= 8)
                     {
-                        fn.BranchIfTrue(fn.GtS(fn.Add(hit, fn.ConstI32(lit.Length)), textLen), lblDone);
+                        fn.BranchIfTrue(fn.GtS(hit, fn.Sub(textLen, fn.ConstI32(lit.Length))), lblDone);
                         var win = fn.CheckBufWindow(bufText, fn.Shl(hit, fn.ConstI32(1)), lit.Length * 2);
                         EmitWindowLiteralCheck(fn, win, 0, lit, lblMismatch);
                         fn.Jump(lblOk);
@@ -2077,7 +2080,7 @@ public static class MicroJitCompiler
         }
 
         var p = fn.LoadLocal(locPos);
-        fn.BranchIfTrue(fn.GtS(fn.Add(p, fn.ConstI32(totalChars)), textLen), failLbl);
+        fn.BranchIfTrue(fn.GtS(p, fn.Sub(textLen, fn.ConstI32(totalChars))), failLbl);
         var win = fn.CheckBufWindow(bufText, fn.Shl(p, fn.ConstI32(1)), totalChars * 2);
 
         int charOff = 0;
@@ -2349,7 +2352,7 @@ public static class MicroJitCompiler
         if (min == max && min is > 0 and <= 8 && cc.FastKind == SimdScanners.CharClassFastKind.SingleRange)
         {
             var p = fn.LoadLocal(locPos);
-            fn.BranchIfTrue(fn.GtS(fn.Add(p, fn.ConstI32(min)), textLen), failLbl);
+            fn.BranchIfTrue(fn.GtS(p, fn.Sub(textLen, fn.ConstI32(min))), failLbl);
             var win = fn.CheckBufWindow(bufText, fn.Shl(p, fn.ConstI32(1)), min * 2);
             int lo = cc.MinBmpChar;
             int width = cc.MaxBmpChar - lo;
@@ -2411,7 +2414,7 @@ public static class MicroJitCompiler
             var curN = fn.LoadLocal(locPos);
             var skipped = fn.SkipCharBitmapU16(bufText, curN, bmpId);
             fn.StoreLocal(locPos, skipped);
-            fn.BranchIfTrue(fn.GeS(skipped, textLen), lblNegDone);
+            fn.BranchIfTrue(fn.GeU(skipped, textLen), lblNegDone);
             var stopC = fn.BufLoadU16(bufText, fn.Shl(skipped, fn.ConstI32(1)));
             fn.BranchIfTrue(fn.LtS(stopC, fn.ConstI32(128)), lblNegDone);
             EmitCharClassBranchIfNoMatch(fn, cc, ccIdx, stopC, lblNegDone, getCcTable);
@@ -2438,7 +2441,7 @@ public static class MicroJitCompiler
         var lblDone = fn.DefineLabel();
         fn.MarkLabel(lblLoop);
         var cur = fn.LoadLocal(locPos);
-        fn.BranchIfTrue(fn.GeS(cur, locLimit.HasValue ? fn.LoadLocal(locLimit.Value) : textLen), lblDone);
+        fn.BranchIfTrue(locLimit.HasValue ? fn.GeS(cur, fn.LoadLocal(locLimit.Value)) : fn.GeU(cur, textLen), lblDone);
         var ch = fn.BufLoadU16(bufText, fn.Shl(cur, fn.ConstI32(1)));
         EmitCharClassBranchIfNoMatch(fn, cc, ccIdx, ch, lblDone, getCcTable);
         fn.StoreLocal(locPos, fn.Add(cur, fn.ConstI32(1)));
